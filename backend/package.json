@@ -1,7 +1,7 @@
 {
   "name": "saathi-companion-backend",
   "version": "2.0.0",
-  "description": "Standalone secure Gemini AI & ElevenLabs Voice HTTPS backend for SAATHI Android companion.",
+  "description": "Standalone secure Gemini AI & Self-Hosted VEXYL-TTS (Indic Parler-TTS) HTTPS backend for SAATHI Android companion.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "express": "^4.21.2",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "ws": "^8.23.1"
   }
 }

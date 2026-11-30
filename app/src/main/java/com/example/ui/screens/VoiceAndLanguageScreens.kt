@@ -133,7 +133,7 @@ fun VoiceSelectionScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Enter a Voice ID from the ElevenLabs Indian Voice Library or search your connected backend below:",
+                        text = "Enter a verified open-source VEXYL-TTS speaker name (e.g., Lalitha, Prakash, Divya, Rohit) or pick one below:",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -143,7 +143,7 @@ fun VoiceSelectionScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("custom_voice_id_input"),
-                        label = { Text("ElevenLabs Voice ID") },
+                        label = { Text("VEXYL-TTS Speaker Name") },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = ElectricViolet,
@@ -158,7 +158,7 @@ fun VoiceSelectionScreen(
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("Display Name (optional)") },
                         placeholder = {
-                            Text(if (targetGender == VoiceGender.FEMALE) "Ananya (Indian Female)" else "Arjun (Indian Male)")
+                            Text(if (targetGender == VoiceGender.FEMALE) "Lalitha (Telugu Female)" else "Prakash (Telugu Male)")
                         },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -204,7 +204,7 @@ fun VoiceSelectionScreen(
 
                     if (uiState.voiceLibraryCandidates.isNotEmpty()) {
                         Text(
-                            text = "ElevenLabs Indian Voices:",
+                            text = "Open-Source VEXYL-TTS Speakers:",
                             style = MaterialTheme.typography.labelLarge,
                             color = SoftBlue
                         )
@@ -397,16 +397,14 @@ fun VoiceSelectionScreen(
                             }
 
                             val statusText = when {
-                                voice.configured && voice.source == "env" ->
-                                    "Configured securely on backend (environment variable)"
                                 voice.configured && voice.source == "backend_settings" ->
-                                    "Configured securely on backend settings"
-                                voice.configured && voice.source == "voice_library" ->
-                                    "Ready via ElevenLabs Indian Voice Library"
+                                    "Configured via backend speaker preference"
+                                voice.configured && voice.source == "vexyl-tts" ->
+                                    "Ready via Self-Hosted Open-Source VEXYL-TTS"
                                 voice.configured ->
                                     "Configured securely on backend"
                                 else ->
-                                    "Resolved securely by backend once HTTPS URL is connected"
+                                    "Resolved by backend once HTTPS URL & VEXYL-TTS are connected"
                             }
                             Text(
                                 text = statusText,
@@ -467,7 +465,7 @@ fun VoiceSelectionScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Auto-play voice replies", style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
-                            Text("Speak SAATHI replies via Eleven v4 Turbo", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Text("Speak SAATHI replies via open-source VEXYL-TTS", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                         }
                         Switch(
                             checked = preferences.autoPlayVoice,
@@ -561,7 +559,7 @@ fun VoiceSelectionScreen(
                         Text("SAATHI Secure AI & Voice Backend", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                     }
                     Text(
-                        text = "Your Gemini API key, ElevenLabs API key, and Voice IDs stay strictly on the backend (backend/server.js) over HTTPS. Nothing sensitive is embedded in this APK.",
+                        text = "Your Gemini API key and self-hosted VEXYL-TTS server URL stay strictly on the backend (backend/server.js) over HTTPS. Zero paid TTS API keys or secrets are embedded in this APK.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -612,7 +610,7 @@ fun VoiceSelectionScreen(
                         if (uiState.voiceTestState is BackendHealthState.Checking) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), color = SoftBlue, strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Testing ElevenLabs Voice...", color = SoftBlue)
+                            Text("Testing Open-Source Voice...", color = SoftBlue)
                         } else {
                             Icon(
                                 imageVector = Icons.Default.GraphicEq,

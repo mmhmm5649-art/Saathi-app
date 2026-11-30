@@ -59,7 +59,7 @@ enum class VoiceGender(val displayName: String) {
 
 enum class SttProvider(val displayName: String, val subtitle: String) {
     ANDROID_SPEECH("Device Speech Recognition", "Built-in multilingual voice input (Telugu, Hindi, English)"),
-    ELEVENLABS_SCRIBE("ElevenLabs Scribe v3 Live", "Cloud multilingual speech recognition via your secure backend")
+    ELEVENLABS_SCRIBE("Self-Hosted Cloud STT", "Optional open-source cloud speech recognition via your secure backend")
 }
 
 enum class VoiceSessionState {
@@ -81,10 +81,10 @@ data class ElevenLabsVoiceOption(
     val accent: String = "Indian",
     val tone: String,
     val description: String,
-    val modelId: String = "eleven_v4_turbo",
+    val modelId: String = "indic-parler-tts",
     val configuredVoiceId: String = "",
     val configured: Boolean = false,
-    val source: String = "backend",
+    val source: String = "vexyl-tts",
     val supportedLanguages: List<SaathiLanguage> = listOf(
         SaathiLanguage.TELUGU,
         SaathiLanguage.HINDI,
@@ -114,32 +114,33 @@ data class BackendVoicesPayload(
 object SaathiVoiceCatalog {
     const val SLOT_FEMALE = "female"
     const val SLOT_MALE = "male"
-    const val DEFAULT_TTS_MODEL = "eleven_v4_turbo"
+    const val DEFAULT_TTS_MODEL = "indic-parler-tts"
 
-    // Logical voice slots keep the selected voice identity stable across Telugu, Hindi, and English.
-    // Actual ElevenLabs Voice Library IDs are resolved from backend settings or /v1/voices.
+    // Logical voice slots keep the selected voice identity stable across languages.
+    // Verified open-source VEXYL-TTS / Indic Parler-TTS speakers (e.g., Telugu: Lalitha/Prakash, Hindi: Divya/Rohit, English: Mary/Thoma)
+    // are resolved dynamically on the backend per selected language.
     val voices: List<ElevenLabsVoiceOption> = listOf(
         ElevenLabsVoiceOption(
             id = SLOT_FEMALE,
             slot = SLOT_FEMALE,
-            name = "SAATHI Female (Indian)",
+            name = "Lalitha / Divya (Indian Female)",
             gender = VoiceGender.FEMALE,
-            accent = "Indian",
+            accent = "Indian Multilingual",
             tone = "Warm, Expressive & Natural",
-            description = "Natural Indian female companion voice tuned for clear Telugu, Hindi, and English.",
+            description = "Open-source Indic Parler-TTS female voice (Telugu: Lalitha, Hindi: Divya, Tamil: Jaya, English: Mary).",
             modelId = DEFAULT_TTS_MODEL,
-            multilingualNote = "Eleven v4 Turbo • Consistent identity across te, hi, en"
+            multilingualNote = "VEXYL-TTS (Indic Parler-TTS) • Zero paid API keys"
         ),
         ElevenLabsVoiceOption(
             id = SLOT_MALE,
             slot = SLOT_MALE,
-            name = "SAATHI Male (Indian)",
+            name = "Prakash / Rohit (Indian Male)",
             gender = VoiceGender.MALE,
-            accent = "Indian",
+            accent = "Indian Multilingual",
             tone = "Warm, Grounded & Friendly",
-            description = "Natural Indian male companion voice tuned for clear Telugu, Hindi, and English.",
+            description = "Open-source Indic Parler-TTS male voice (Telugu: Prakash, Hindi: Rohit, Malayalam: Harish, English: Thoma).",
             modelId = DEFAULT_TTS_MODEL,
-            multilingualNote = "Eleven v4 Turbo • Consistent identity across te, hi, en"
+            multilingualNote = "VEXYL-TTS (Indic Parler-TTS) • Zero paid API keys"
         )
     )
 

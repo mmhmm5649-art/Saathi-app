@@ -23,9 +23,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -44,8 +49,35 @@ class VoiceBackendClientTest {
     private val sttArtificialDelayMs = AtomicInteger(0)
     @Volatile
     private var sttStartedLatch: java.util.concurrent.CountDownLatch? = null
-    private var configuredFemaleId = "indian_female_lib_01"
-    private var configuredMaleId = "indian_male_lib_02"
+    private var configuredFemaleSpeaker = "Lalitha"
+    private var configuredMaleSpeaker = "Prakash"
+
+    /**
+     * Generates a genuine 16-bit mono PCM RIFF/WAVE binary with non-zero audible waveform samples.
+     */
+    private fun createTestWavBytes(frequencyHz: Double = 440.0, durationMs: Int = 80, sampleRate: Int = 24000): ByteArray {
+        val numSamples = (sampleRate * durationMs) / 1000
+        val dataSize = numSamples * 2
+        val buf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buf.putInt(36 + dataSize)
+        buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buf.putInt(16)
+        buf.putShort(1) // PCM
+        buf.putShort(1) // mono
+        buf.putInt(sampleRate)
+        buf.putInt(sampleRate * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray(Charsets.US_ASCII))
+        buf.putInt(dataSize)
+        for (i in 0 until numSamples) {
+            val sample = (12000.0 * sin(2.0 * PI * frequencyHz * i / sampleRate)).roundToInt().toShort()
+            buf.putShort(sample)
+        }
+        return buf.array()
+    }
 
     @Before
     fun setUp() {
@@ -57,11 +89,14 @@ class VoiceBackendClientTest {
             val json = JSONObject().apply {
                 put("ok", true)
                 put("geminiConfigured", true)
-                put("elevenLabsConfigured", true)
-                put("elevenLabsAuthenticated", true)
+                put("ttsProvider", "vexyl-tts")
+                put("ttsModel", "indic-parler-tts")
+                put("ttsConfigured", true)
+                put("ttsReachable", true)
+                put("ttsDevice", "cpu")
+                put("ttsStatusMessage", "Self-hosted VEXYL-TTS ready (ai4bharat/indic-parler-tts)")
                 put("voicesReady", JSONObject().put("female", true).put("male", true))
-                put("ttsModel", "eleven_v4_turbo")
-                put("sttModel", "scribe_v3_live")
+                put("sttModel", "device-android-speech")
             }.toString().toByteArray()
             exchange.sendResponseHeaders(200, json.size.toLong())
             exchange.responseBody.use { it.write(json) }
@@ -73,13 +108,21 @@ class VoiceBackendClientTest {
             val reqBody = JSONObject(exchange.requestBody.bufferedReader().readText())
             val slot = reqBody.optString("voiceSlot", "female")
             val lang = reqBody.optString("languageCode", "en")
+            val speaker = when (lang) {
+                "te" -> if (slot == "male") "Prakash" else "Lalitha"
+                "hi" -> if (slot == "male") "Rohit" else "Divya"
+                else -> if (slot == "male") "Thoma" else "Mary"
+            }
             val payload = JSONObject().apply {
                 put("ok", true)
+                put("provider", "vexyl-tts")
                 put("authenticated", true)
+                put("reachable", true)
                 put("voiceSlot", slot)
+                put("speaker", speaker)
                 put("languageCode", lang)
-                put("modelUsed", "eleven_v4_turbo")
-                put("audioBytes", 2048)
+                put("modelUsed", "indic-parler-tts")
+                put("audioBytes", 3884)
                 put("voicesVerified", JSONObject().put("female", true).put("male", true))
             }.toString().toByteArray()
             exchange.sendResponseHeaders(200, payload.size.toLong())
@@ -92,39 +135,42 @@ class VoiceBackendClientTest {
             val path = exchange.requestURI.path
             if (path.endsWith("/config") && exchange.requestMethod == "POST") {
                 val reqBody = JSONObject(exchange.requestBody.bufferedReader().readText())
-                if (reqBody.has("femaleVoiceId")) configuredFemaleId = reqBody.getString("femaleVoiceId")
-                if (reqBody.has("maleVoiceId")) configuredMaleId = reqBody.getString("maleVoiceId")
+                if (reqBody.has("femaleVoiceId")) configuredFemaleSpeaker = reqBody.getString("femaleVoiceId")
+                if (reqBody.has("maleVoiceId")) configuredMaleSpeaker = reqBody.getString("maleVoiceId")
             }
 
             val voices = JSONArray().apply {
                 put(JSONObject().apply {
                     put("slot", "female")
                     put("gender", "FEMALE")
-                    put("voiceId", configuredFemaleId)
-                    put("name", "Ananya (Indian Female)")
-                    put("accent", "Indian")
+                    put("voiceId", configuredFemaleSpeaker)
+                    put("speaker", configuredFemaleSpeaker)
+                    put("name", "$configuredFemaleSpeaker (Indian Female)")
+                    put("accent", "Indian Multilingual")
                     put("tone", "Warm & Expressive")
-                    put("description", "Natural Indian female voice")
-                    put("modelId", "eleven_v4_turbo")
+                    put("description", "Open-source Indic Parler-TTS female voice")
+                    put("modelId", "indic-parler-tts")
                     put("configured", true)
-                    put("source", "voice_library")
+                    put("source", "vexyl-tts")
                 })
                 put(JSONObject().apply {
                     put("slot", "male")
                     put("gender", "MALE")
-                    put("voiceId", configuredMaleId)
-                    put("name", "Arjun (Indian Male)")
-                    put("accent", "Indian")
+                    put("voiceId", configuredMaleSpeaker)
+                    put("speaker", configuredMaleSpeaker)
+                    put("name", "$configuredMaleSpeaker (Indian Male)")
+                    put("accent", "Indian Multilingual")
                     put("tone", "Grounded & Friendly")
-                    put("description", "Natural Indian male voice")
-                    put("modelId", "eleven_v4_turbo")
+                    put("description", "Open-source Indic Parler-TTS male voice")
+                    put("modelId", "indic-parler-tts")
                     put("configured", true)
-                    put("source", "voice_library")
+                    put("source", "vexyl-tts")
                 })
             }
             val payload = JSONObject().apply {
-                put("ttsModel", "eleven_v4_turbo")
-                put("sttModel", "scribe_v3_live")
+                put("ttsProvider", "vexyl-tts")
+                put("ttsModel", "indic-parler-tts")
+                put("sttModel", "device-android-speech")
                 put("voices", voices)
             }.toString().toByteArray()
             exchange.sendResponseHeaders(200, payload.size.toLong())
@@ -149,11 +195,13 @@ class VoiceBackendClientTest {
                 exchange.sendResponseHeaders(statusCode, errPayload.size.toLong())
                 exchange.responseBody.use { it.write(errPayload) }
             } else {
-                val langCode = body.optString("languageCode", "en")
-                val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x04) + langCode.toByteArray() + ByteArray(64) { 0x2A }
-                exchange.responseHeaders.add("Content-Type", "audio/mpeg")
-                exchange.sendResponseHeaders(200, fakeMp3.size.toLong())
-                exchange.responseBody.use { it.write(fakeMp3) }
+                val isMale = body.optString("voiceSlot", "female") == "male"
+                val wavBytes = createTestWavBytes(frequencyHz = if (isMale) 220.0 else 440.0, durationMs = 80)
+                exchange.responseHeaders.add("Content-Type", "audio/wav")
+                exchange.responseHeaders.add("X-Saathi-Tts-Provider", "vexyl-tts")
+                exchange.responseHeaders.add("X-Saathi-Model-Used", "indic-parler-tts")
+                exchange.sendResponseHeaders(200, wavBytes.size.toLong())
+                exchange.responseBody.use { it.write(wavBytes) }
             }
         }
         server.createContext("/v1/tts/stream", ttsHandler)
@@ -175,7 +223,7 @@ class VoiceBackendClientTest {
                 if (retryAfter != null) {
                     exchange.responseHeaders.add("Retry-After", retryAfter)
                 }
-                val errPayload = JSONObject().put("error", "Scribe busy").toString().toByteArray()
+                val errPayload = JSONObject().put("error", "Self-hosted STT busy").toString().toByteArray()
                 exchange.sendResponseHeaders(statusCode, errPayload.size.toLong())
                 exchange.responseBody.use { it.write(errPayload) }
                 return@createContext
@@ -203,27 +251,27 @@ class VoiceBackendClientTest {
     }
 
     @Test
-    fun `sample conversations in Telugu, Hindi, and English preview both voices and preserve selected voice identity`() = runTest {
+    fun `sample conversations in Telugu, Hindi, and English preview both voices and preserve selected voice identity with real WAV audio`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val client = VoiceBackendClient(context = context, clientTokenProvider = { "test_saathi_client_token" })
 
         val health = client.checkHealth(baseUrl)
         assertTrue(health is VoiceBackendResult.Success)
-        assertTrue((health as VoiceBackendResult.Success).data.contains("eleven_v4_turbo"))
+        assertTrue((health as VoiceBackendResult.Success).data.contains("indic-parler-tts"))
         assertTrue(health.data.contains("Gemini"))
 
-        // Fetch configurable Indian Male & Female voices from backend
+        // Fetch open-source VEXYL-TTS Male & Female voices from backend
         val voicesRes = client.fetchConfiguredVoices(baseUrl)
         assertTrue(voicesRes is VoiceBackendResult.Success)
         val voices = (voicesRes as VoiceBackendResult.Success).data.voices
         assertEquals(2, voices.size)
 
-        // Preview both Female and Male voices before selecting
+        // Preview both Female (Lalitha) and Male (Prakash) Telugu voices and verify real RIFF/WAVE files
         val previewFemale = client.synthesizeSpeechToCacheFile(
             baseUrl = baseUrl,
             text = SaathiLanguage.TELUGU.sampleReply,
             voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-            voiceId = configuredFemaleId,
+            voiceId = configuredFemaleSpeaker,
             modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
             language = SaathiLanguage.TELUGU,
             speed = 1.0f,
@@ -233,7 +281,7 @@ class VoiceBackendClientTest {
             baseUrl = baseUrl,
             text = SaathiLanguage.TELUGU.sampleReply,
             voiceSlot = SaathiVoiceCatalog.SLOT_MALE,
-            voiceId = configuredMaleId,
+            voiceId = configuredMaleSpeaker,
             modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
             language = SaathiLanguage.TELUGU,
             speed = 1.0f,
@@ -241,23 +289,31 @@ class VoiceBackendClientTest {
         )
         assertTrue(previewFemale is VoiceBackendResult.Success)
         assertTrue(previewMale is VoiceBackendResult.Success)
-        (previewFemale as VoiceBackendResult.Success).data.delete()
-        (previewMale as VoiceBackendResult.Success).data.delete()
+        val femaleFile = (previewFemale as VoiceBackendResult.Success).data
+        val maleFile = (previewMale as VoiceBackendResult.Success).data
+        assertTrue("Expected .wav cached audio file, got ${femaleFile.name}", femaleFile.name.endsWith(".wav"))
+        assertTrue("Expected .wav cached audio file, got ${maleFile.name}", maleFile.name.endsWith(".wav"))
+        val femaleWavBytes = femaleFile.readBytes()
+        assertArrayEquals("RIFF".toByteArray(Charsets.US_ASCII), femaleWavBytes.copyOfRange(0, 4))
+        assertArrayEquals("WAVE".toByteArray(Charsets.US_ASCII), femaleWavBytes.copyOfRange(8, 12))
+        assertTrue(femaleWavBytes.size > 44)
+        femaleFile.delete()
+        maleFile.delete()
 
-        // Configure a new Indian Female voice ID via backend settings
+        // Configure verified speaker via backend settings
         val configUpdate = client.updateBackendVoiceConfig(
             baseUrl = baseUrl,
             gender = VoiceGender.FEMALE,
-            voiceId = "custom_telugu_female_777",
-            voiceName = "Kavya (Telugu/Hindi/English)"
+            voiceId = "Divya",
+            voiceName = "Divya (Indian Female)"
         )
         assertTrue(configUpdate is VoiceBackendResult.Success)
         assertEquals(
-            "custom_telugu_female_777",
+            "Divya",
             (configUpdate as VoiceBackendResult.Success).data.voices.first { it.gender == VoiceGender.FEMALE }.configuredVoiceId
         )
 
-        // Sample 3-language conversation maintaining the exact same Female voice identity across te, hi, en
+        // Sample 3-language conversation maintaining the exact same Female voice slot across te, hi, en
         capturedTtsRequests.clear()
         capturedTtsPaths.clear()
 
@@ -270,26 +326,29 @@ class VoiceBackendClientTest {
                 baseUrl = baseUrl,
                 text = lang.sampleReply,
                 voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-                voiceId = "custom_telugu_female_777",
+                voiceId = "Divya",
                 modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
                 language = lang,
                 speed = 1.0f,
                 isPreview = false
             )
             assertTrue(ttsRes is VoiceBackendResult.Success)
-            (ttsRes as VoiceBackendResult.Success).data.delete()
+            val file = (ttsRes as VoiceBackendResult.Success).data
+            val wav = file.readBytes()
+            assertArrayEquals("RIFF".toByteArray(Charsets.US_ASCII), wav.copyOfRange(0, 4))
+            file.delete()
         }
 
         assertEquals(3, capturedTtsRequests.size)
         assertEquals(listOf("te", "hi", "en"), capturedTtsRequests.map { it.getString("languageCode") })
         assertTrue(capturedTtsRequests.all { it.getString("voiceSlot") == "female" })
-        assertTrue(capturedTtsRequests.all { it.getString("voiceId") == "custom_telugu_female_777" })
-        assertTrue(capturedTtsRequests.all { it.getString("modelId") == "eleven_v4_turbo" })
+        assertTrue(capturedTtsRequests.all { it.getString("voiceId") == "Divya" })
+        assertTrue(capturedTtsRequests.all { it.getString("modelId") == "indic-parler-tts" })
         assertTrue(capturedTtsPaths.all { it == "/v1/tts/stream" })
     }
 
     @Test
-    fun `openTtsAudioSource returns ProgressiveStream immediately with initialBytes for Telugu Hindi English`() = runTest {
+    fun `openTtsAudioSource returns ProgressiveStream immediately with initial WAV bytes for Telugu Hindi English`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val client = VoiceBackendClient(context = context, clientTokenProvider = { "test_saathi_client_token" })
 
@@ -298,7 +357,7 @@ class VoiceBackendClientTest {
                 baseUrl = baseUrl,
                 text = lang.sampleReply,
                 voiceSlot = SaathiVoiceCatalog.SLOT_MALE,
-                voiceId = configuredMaleId,
+                voiceId = configuredMaleSpeaker,
                 modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
                 language = lang,
                 speed = 1.0f,
@@ -308,10 +367,12 @@ class VoiceBackendClientTest {
             val source = (res as VoiceBackendResult.Success).data
             assertTrue(source is TtsAudioSource.ProgressiveStream)
             val stream = source as TtsAudioSource.ProgressiveStream
+            assertEquals("audio/wav", stream.contentType)
             assertTrue(stream.initialBytes.isNotEmpty())
             val remaining = stream.byteStream.readBytes()
             val all = stream.initialBytes + remaining
-            assertArrayEquals(byteArrayOf(0x49, 0x44, 0x33, 0x04), all.copyOfRange(0, 4))
+            assertArrayEquals("RIFF".toByteArray(Charsets.US_ASCII), all.copyOfRange(0, 4))
+            assertArrayEquals("WAVE".toByteArray(Charsets.US_ASCII), all.copyOfRange(8, 12))
             stream.closeQuietly()
             stream.onStreamAborted(stream.cacheKey)
         }
@@ -329,7 +390,7 @@ class VoiceBackendClientTest {
             baseUrl = baseUrl,
             text = "Rate limit recovery test",
             voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-            voiceId = configuredFemaleId,
+            voiceId = configuredFemaleSpeaker,
             modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
             language = SaathiLanguage.ENGLISH,
             speed = 1.0f,
@@ -353,7 +414,7 @@ class VoiceBackendClientTest {
                     baseUrl = baseUrl,
                     text = "Hey! I'm SAATHI",
                     voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-                    voiceId = configuredFemaleId,
+                    voiceId = configuredFemaleSpeaker,
                     modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
                     language = SaathiLanguage.ENGLISH,
                     speed = 1.0f,
@@ -365,7 +426,7 @@ class VoiceBackendClientTest {
                     baseUrl = baseUrl,
                     text = "Hey! I'm SAATHI",
                     voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-                    voiceId = configuredFemaleId,
+                    voiceId = configuredFemaleSpeaker,
                     modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
                     language = SaathiLanguage.ENGLISH,
                     speed = 1.0f,
@@ -382,7 +443,7 @@ class VoiceBackendClientTest {
             baseUrl = baseUrl,
             text = "Hey! I'm SAATHI",
             voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-            voiceId = configuredFemaleId,
+            voiceId = configuredFemaleSpeaker,
             modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
             language = SaathiLanguage.ENGLISH,
             speed = 1.0f,
@@ -396,8 +457,8 @@ class VoiceBackendClientTest {
         val update = client.updateBackendVoiceConfig(
             baseUrl = baseUrl,
             gender = VoiceGender.FEMALE,
-            voiceId = "updated_female_voice_99",
-            voiceName = "Meera"
+            voiceId = "Mary",
+            voiceName = "Mary (Indian English)"
         )
         assertTrue(update is VoiceBackendResult.Success)
 
@@ -405,7 +466,7 @@ class VoiceBackendClientTest {
             baseUrl = baseUrl,
             text = "Hey! I'm SAATHI",
             voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-            voiceId = configuredFemaleId,
+            voiceId = configuredFemaleSpeaker,
             modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
             language = SaathiLanguage.ENGLISH,
             speed = 1.0f,
@@ -429,7 +490,7 @@ class VoiceBackendClientTest {
     }
 
     @Test
-    fun `cancelActiveSttRequest cancels in-flight Scribe call cleanly`() = kotlinx.coroutines.runBlocking {
+    fun `cancelActiveSttRequest cancels in-flight STT call cleanly`() = kotlinx.coroutines.runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val client = VoiceBackendClient(context = context, clientTokenProvider = { "test_saathi_client_token" })
         val latch = java.util.concurrent.CountDownLatch(1)
@@ -450,7 +511,7 @@ class VoiceBackendClientTest {
         job.await()
 
         assertTrue(
-            "Expected CancellationException when cancelActiveSttRequest() aborts in-flight Scribe upload, got $thrown",
+            "Expected CancellationException when cancelActiveSttRequest() aborts in-flight STT upload, got $thrown",
             thrown is kotlinx.coroutines.CancellationException
         )
     }
@@ -470,7 +531,7 @@ class VoiceBackendClientTest {
             baseUrl = baseUrl,
             text = "Hello from standalone SAATHI companion",
             voiceSlot = SaathiVoiceCatalog.SLOT_FEMALE,
-            voiceId = configuredFemaleId,
+            voiceId = configuredFemaleSpeaker,
             modelId = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
             language = SaathiLanguage.ENGLISH,
             speed = 1.0f,
@@ -501,7 +562,7 @@ class VoiceBackendClientTest {
     }
 
     @Test
-    fun `testVoiceConnection verifies Male and Female voices across Telugu Hindi English and reports unauthenticated health honestly`() = runTest {
+    fun `testVoiceConnection verifies Male and Female voices across Telugu Hindi English and reports unreachable VEXYL-TTS honestly`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val client = VoiceBackendClient(context = context, clientTokenProvider = { "test_token" })
 
@@ -512,31 +573,32 @@ class VoiceBackendClientTest {
                 val msg = (res as VoiceBackendResult.Success).data
                 assertTrue(msg.contains(gender.displayName))
                 assertTrue(msg.contains(lang.displayName))
-                assertTrue(msg.contains("eleven_v4_turbo"))
+                assertTrue(msg.contains("indic-parler-tts"))
             }
         }
 
-        // Verify checkHealth does NOT claim connected when elevenLabsAuthenticated is false
-        val unauthServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        unauthServer.createContext("/health") { exchange ->
+        // Verify checkHealth does NOT claim connected when self-hosted VEXYL-TTS is unreachable
+        val downServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        downServer.createContext("/health") { exchange ->
             val json = JSONObject().apply {
                 put("ok", true)
                 put("geminiConfigured", true)
-                put("elevenLabsConfigured", true)
-                put("elevenLabsAuthenticated", false)
-                put("elevenLabsStatusMessage", "ElevenLabs API key authentication failed on the backend server.")
+                put("ttsProvider", "vexyl-tts")
+                put("ttsConfigured", true)
+                put("ttsReachable", false)
+                put("ttsStatusMessage", "Could not reach self-hosted VEXYL-TTS server.")
             }.toString().toByteArray()
             exchange.sendResponseHeaders(200, json.size.toLong())
             exchange.responseBody.use { it.write(json) }
         }
-        unauthServer.start()
+        downServer.start()
         try {
-            val unauthUrl = "http://127.0.0.1:${unauthServer.address.port}"
-            val health = client.checkHealth(unauthUrl)
+            val downUrl = "http://127.0.0.1:${downServer.address.port}"
+            val health = client.checkHealth(downUrl)
             assertTrue(health is VoiceBackendResult.Error)
-            assertTrue((health as VoiceBackendResult.Error).message.contains("authentication failed", ignoreCase = true))
+            assertTrue((health as VoiceBackendResult.Error).message.contains("VEXYL-TTS", ignoreCase = true))
         } finally {
-            unauthServer.stop(0)
+            downServer.stop(0)
         }
     }
 }

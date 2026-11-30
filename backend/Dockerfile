@@ -5,7 +5,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY server.js voiceService.js geminiService.js securityMiddleware.js ./
+COPY server.js voiceService.js vexylTtsProvider.js geminiService.js securityMiddleware.js ./
 
 ENV NODE_ENV=production
 ENV PORT=8080

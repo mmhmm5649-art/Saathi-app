@@ -544,7 +544,7 @@ fun VoiceCompanionScreen(
                                 textAlign = TextAlign.Center
                             )
                             TextButton(onClick = onOpenVoiceSelect) {
-                                Text("Configure ElevenLabs Backend", color = SoftBlue)
+                                Text("Configure Voice Backend", color = SoftBlue)
                             }
                         }
                     }

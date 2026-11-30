@@ -1,42 +1,46 @@
-# SAATHI Standalone AI & Voice Backend
+# SAATHI Standalone AI & Self-Hosted Open-Source Voice Backend
 
-This lightweight Express service keeps your `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and ElevenLabs Male/Female Voice IDs exclusively on the server — never inside the Android APK or GitHub source.
+This lightweight Express service runs on Render (even Render Free's 512 MB RAM tier) and proxies:
+- **Google Gemini AI** (`GEMINI_API_KEY` stays strictly server-side, never in the Android APK).
+- **Self-Hosted Open-Source Multilingual TTS** via **`vexyl-ai/vexyl-tts`** wrapping **`ai4bharat/indic-parler-tts`** (both **Apache-2.0** licensed — zero ElevenLabs or paid TTS API keys required).
 
-## Key Capabilities
-- **Direct Gemini API Streaming (`POST /v1/chat/stream`)**: Streams natural conversational replies via Server-Sent Events (SSE) using `gemini-2.5-flash` with automatic fallback to `gemini-2.5-flash-lite` on timeout, 429, or 5xx errors, plus full cancellation propagation.
-- **Structured Memory Extraction (`POST /v1/memory/extract`)**: Suggests durable personal facts for SAATHI's on-device Room memory store.
-- **Eleven v4 Turbo (`eleven_v4_turbo`)**: Low-latency expressive speech streaming with automatic fallback (`eleven_v4` -> `eleven_flash_v2_5` -> `eleven_multilingual_v2`).
-- **Scribe v3 Live (`scribe_v3_live`)**: Multilingual speech recognition (`te`, `hi`, `en`) with automatic fallback (`scribe_v3` -> `scribe_v2` -> `scribe_v1`).
-- **Configurable Indian Voice IDs**: Pin `ELEVENLABS_FEMALE_VOICE_ID` / `ELEVENLABS_MALE_VOICE_ID` in server environment variables, auto-discover Indian voices from ElevenLabs, or update dynamically via `POST /v1/voices/config`.
-- **Standalone Security**: Per-IP sliding-window rate limiting, payload size & schema validation, hardened response headers, optional `REQUIRE_HTTPS=true`, and optional shared `SAATHI_BACKEND_ACCESS_TOKEN`.
+## Why a Two-Service Architecture Is Required for Render Free
+- **`vexyl-ai/vexyl-tts` + `ai4bharat/indic-parler-tts`** requires **~4–6 GB disk** and **~4–6 GB RAM on CPU** (or **3–4 GB VRAM** on GPU).
+- Render Free provides only **512 MB RAM**, so running the neural TTS weights directly inside Render Free will fail with out-of-memory errors.
+- **Recommended architecture:** Keep this lightweight Node.js backend (`backend/`) on Render Free (< 80 MB RAM) and connect it via `VEXYL_TTS_URL` to a separate self-hosted `vexyl-ai/vexyl-tts` instance (Hugging Face Spaces Free 16 GB CPU, Oracle Cloud Always Free 24 GB ARM VM, local PC + Cloudflare Tunnel, or a GPU container such as Cloud Run GPU).
+
+## Verified Languages & Speakers (`ai4bharat/indic-parler-tts` / `vexyl-tts`)
+| Language | Code | VEXYL Lang | Default Female | Default Male | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Telugu | `te` | `te-IN` | **Lalitha** | **Prakash** | Also `Kiran`; Roman Telugu display auto-mapped to spoken Telugu |
+| Hindi | `hi` | `hi-IN` | **Divya** | **Rohit** | Also `Rani`, `Aman` |
+| Tamil | `ta` | `ta-IN` | **Jaya** | **Rohit** | Also `Kavitha` (female); male uses cross-lingual male profile |
+| Malayalam | `ml` | `ml-IN` | **Anjali** | **Harish** | Also `Anju` |
+| Kannada | `kn` | `kn-IN` | **Anu** | **Suresh** | Also `Vidya`, `Chetan` |
+| Bengali | `bn` | `bn-IN` | **Aditi** | **Arjun** | Also `Rashmi`, `Riya`, `Tapan`, `Arnav` |
+| Punjabi | `pa` | `pa-IN` | **Divjot** | **Gurpreet** | Extended VEXYL-TTS support |
+| Marathi | `mr` | `mr-IN` | **Sunita** | **Sanjay** | Also `Radha`, `Isha`, `Nikhil`, `Varun` |
+| Gujarati | `gu` | `gu-IN` | **Neha** | **Yash** | Native |
+| Bhojpuri | `bho` | `hi-IN` | **Divya** | **Rohit** | Devanagari bridge via `hi-IN` |
+| English | `en` | `en-IN` | **Mary** | **Thoma** | Also `Meera`, `Swapna`, `Sneha`, `Priya`, `Dinesh`, `Jatin`, `Aakash`, `Kabir`, `Tarun` |
 
 ## Endpoints
-- `GET /health` -> Gemini + authenticated ElevenLabs readiness, models, and Male/Female voice slot status (never exposes raw Voice IDs or keys)
-- `POST /v1/voice/test` (and `GET /v1/health/voice`) -> Live authenticated ElevenLabs verification: validates API key, verifies Male & Female Voice IDs, and runs a real TTS synthesis test for `te` / `hi` / `en`
+- `GET /health` -> Gemini + self-hosted VEXYL-TTS readiness, model, device, and supported languages (never exposes internal `VEXYL_TTS_URL` or credentials)
+- `POST /v1/voice/test` & `GET /v1/health/voice` -> Live VEXYL-TTS health check + verified WAV synthesis test
 - `POST /v1/chat/stream` -> SSE streaming Gemini conversation endpoint
 - `POST /v1/memory/extract` -> Structured JSON memory suggestion endpoint
-- `GET /v1/voices` -> Sanitized active Female and Male voice slot metadata (Voice IDs stay strictly server-side)
-- `GET /v1/voices/library?gender=female|male&search=...` -> Search natural Indian voices in the ElevenLabs Voice Library
-- `POST /v1/voices/config` -> Update backend Female/Male Voice IDs or models
-- `POST /v1/tts/stream` & `POST /v1/tts/preview` -> Stream `audio/mpeg`
-- `POST /v1/stt` -> Transcribe speech audio via Scribe
+- `GET /v1/voices` -> Sanitized Female & Male voice slot metadata
+- `GET /v1/voices/library?gender=female|male&lang=...&search=...` -> Browse verified open-source speakers
+- `POST /v1/voices/config` -> Update runtime preferred verified speaker
+- `POST /v1/tts/stream` & `POST /v1/tts/preview` -> Stream validated `audio/wav` audio (with LRU caching & concurrent request coalescing)
+- `POST /v1/stt` -> Optional self-hosted STT proxy via `VEXYL_STT_URL` (Android Device Speech Recognition is used by default)
 
-## Quick Deploy (Render / Railway / Fly.io / Google Cloud Run)
-A production `Dockerfile` is included in `backend/`. Set these environment variables on your host:
-- `GEMINI_API_KEY`
-- `ELEVENLABS_API_KEY`
-- `ELEVENLABS_FEMALE_VOICE_ID`
-- `ELEVENLABS_MALE_VOICE_ID`
-- `REQUIRE_HTTPS=true`
-
-Local run (Node 20+):
+## Local Run (Node 20+)
 ```bash
 cd backend
-npm install
+npm ci
 export GEMINI_API_KEY="your_gemini_api_key"
-export ELEVENLABS_API_KEY="your_elevenlabs_api_key"
-export ELEVENLABS_FEMALE_VOICE_ID="your_indian_female_voice_id"
-export ELEVENLABS_MALE_VOICE_ID="your_indian_male_voice_id"
+export VEXYL_TTS_URL="https://your-self-hosted-vexyl-tts.example.com"
 export REQUIRE_HTTPS="true"
 npm start
 ```

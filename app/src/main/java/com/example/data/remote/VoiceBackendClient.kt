@@ -49,6 +49,7 @@ sealed interface TtsAudioSource {
         val initialBytes: ByteArray,
         val byteStream: InputStream,
         val cacheKey: String,
+        val contentType: String = "audio/wav",
         val onStreamPersisted: (String, ByteArray) -> Unit,
         val onStreamAborted: (String) -> Unit
     ) : TtsAudioSource {
@@ -130,7 +131,7 @@ class VoiceBackendClient(
         val trimmed = baseUrl.trim().trimEnd('/')
         if (trimmed.isBlank()) {
             return@withContext VoiceBackendResult.NotConfigured(
-                "Enter your deployed SAATHI Backend HTTPS URL to enable Gemini AI and ElevenLabs speech."
+                "Enter your deployed SAATHI Backend HTTPS URL to enable Gemini AI and open-source VEXYL-TTS speech."
             )
         }
         val cleanUrl = validateBackendUrl(trimmed)
@@ -146,44 +147,60 @@ class VoiceBackendClient(
                 if (response.isSuccessful) {
                     val json = runCatching { JSONObject(body) }.getOrNull()
                     val geminiConfigured = json?.optBoolean("geminiConfigured", true) ?: true
-                    val elevenConfigured = json?.optBoolean("elevenLabsConfigured", false) ?: false
-                    val elevenAuthenticated = if (json != null && json.has("elevenLabsAuthenticated")) {
-                        json.optBoolean("elevenLabsAuthenticated", false)
-                    } else {
-                        elevenConfigured
+                    val ttsProvider = json?.optString("ttsProvider", "vexyl-tts")
+                        ?.ifBlank { "vexyl-tts" } ?: "vexyl-tts"
+                    val ttsConfigured = when {
+                        json == null -> false
+                        json.has("ttsConfigured") -> json.optBoolean("ttsConfigured", false)
+                        json.has("elevenLabsConfigured") -> json.optBoolean("elevenLabsConfigured", false)
+                        else -> false
                     }
-                    val elevenStatusMsg = json?.optString("elevenLabsStatusMessage", "").orEmpty()
+                    val ttsReachable = when {
+                        json == null -> false
+                        json.has("ttsReachable") -> json.optBoolean("ttsReachable", false)
+                        json.has("elevenLabsAuthenticated") -> json.optBoolean("elevenLabsAuthenticated", false)
+                        else -> ttsConfigured
+                    }
+                    val ttsStatusMsg = json?.optString("ttsStatusMessage", "")
+                        ?.ifBlank { json.optString("elevenLabsStatusMessage", "") }
+                        .orEmpty()
                     val voicesReady = json?.optJSONObject("voicesReady")
                     val femaleReady = voicesReady?.optBoolean("female", true) ?: true
                     val maleReady = voicesReady?.optBoolean("male", true) ?: true
                     val ttsModel = json?.optString("ttsModel", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
+                        ?.ifBlank { SaathiVoiceCatalog.DEFAULT_TTS_MODEL }
                         ?: SaathiVoiceCatalog.DEFAULT_TTS_MODEL
-                    val sttModel = json?.optString("sttModel", "scribe_v3_live") ?: "scribe_v3_live"
+                    val sttModel = json?.optString("sttModel", "device-android-speech")
+                        ?.ifBlank { "device-android-speech" } ?: "device-android-speech"
                     when {
-                        !geminiConfigured && !elevenConfigured ->
-                            VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY and ELEVENLABS_API_KEY are missing on the server.")
+                        !geminiConfigured && !ttsConfigured ->
+                            VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY and VEXYL_TTS_URL are missing on the server.")
                         !geminiConfigured ->
                             VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY is missing on the server.")
-                        !elevenConfigured ->
-                            VoiceBackendResult.Error("Backend reachable, but ELEVENLABS_API_KEY is missing on the server.")
-                        !elevenAuthenticated ->
+                        !ttsConfigured ->
                             VoiceBackendResult.Error(
-                                elevenStatusMsg.ifBlank {
-                                    "Backend reachable, but ElevenLabs API authentication failed. Verify ELEVENLABS_API_KEY on the backend."
+                                ttsStatusMsg.ifBlank {
+                                    "Backend reachable, but self-hosted VEXYL_TTS_URL is not configured on the server. Gemini text chat still works."
+                                }
+                            )
+                        !ttsReachable ->
+                            VoiceBackendResult.Error(
+                                ttsStatusMsg.ifBlank {
+                                    "Backend reachable, but self-hosted VEXYL-TTS service is currently unavailable. Gemini text chat still works."
                                 }
                             )
                         !femaleReady && !maleReady ->
                             VoiceBackendResult.Error(
-                                "Backend authenticated, but ELEVENLABS_FEMALE_VOICE_ID and ELEVENLABS_MALE_VOICE_ID are not configured."
+                                "Backend reachable, but Female and Male voices are not ready on the TTS server."
                             )
                         else -> {
                             val voiceSlotSummary = when {
                                 femaleReady && maleReady -> "Male & Female voices ready"
-                                femaleReady -> "Female voice ready (Male unconfigured)"
-                                else -> "Male voice ready (Female unconfigured)"
+                                femaleReady -> "Female voice ready"
+                                else -> "Male voice ready"
                             }
                             VoiceBackendResult.Success(
-                                "Connected • Gemini + ElevenLabs ($ttsModel • $sttModel • $voiceSlotSummary)"
+                                "Connected • Gemini + $ttsProvider ($ttsModel • $sttModel • $voiceSlotSummary)"
                             )
                         }
                     }
@@ -231,14 +248,16 @@ class VoiceBackendClient(
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                 if (response.isSuccessful && json != null &&
                     json.optBoolean("ok", false) &&
-                    json.optBoolean("authenticated", false)
+                    (json.optBoolean("reachable", false) || json.optBoolean("authenticated", false))
                 ) {
                     val modelUsed = json.optString("modelUsed", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
+                    val speaker = json.optString("speaker", "").trim()
                     val audioBytes = json.optInt("audioBytes", 0)
                     val voicesVerified = json.optJSONObject("voicesVerified")
                     val femaleOk = voicesVerified?.optBoolean("female", false) ?: false
                     val maleOk = voicesVerified?.optBoolean("male", false) ?: false
                     val voiceSummary = when {
+                        speaker.isNotBlank() -> "$speaker verified"
                         femaleOk && maleOk -> "Male & Female verified"
                         femaleOk -> "Female verified"
                         maleOk -> "Male verified"
@@ -535,14 +554,21 @@ class VoiceBackendClient(
 
                     onFirstAudioChunk(nanoClock())
                     val initialBytes = firstChunkBuf.copyOf(firstRead)
+                    val responseContentType = response.header("Content-Type")
+                        ?.substringBefore(";")
+                        ?.trim()
+                        ?.lowercase()
+                        .orEmpty()
+                        .ifBlank { "audio/wav" }
                     val streamSource = TtsAudioSource.ProgressiveStream(
                         call = call,
                         response = response,
                         initialBytes = initialBytes,
                         byteStream = inputStream,
                         cacheKey = requestKey,
+                        contentType = responseContentType,
                         onStreamPersisted = { key, fullBytes ->
-                            val file = persistToCacheFile(key, fullBytes)
+                            val file = persistToCacheFile(key, fullBytes, responseContentType)
                             inFlightRequests.remove(key, ownerDeferred)
                             ownerDeferred.complete(file)
                             activeTtsCalls.remove(call)
@@ -598,12 +624,14 @@ class VoiceBackendClient(
             is VoiceBackendResult.Success -> {
                 when (val source = sourceRes.data) {
                     is TtsAudioSource.CachedFile -> {
-                        val copy = File.createTempFile("saathi_tts_", ".mp3", context.cacheDir)
+                        val ext = if (source.file.name.endsWith(".mp3", ignoreCase = true)) ".mp3" else ".wav"
+                        val copy = File.createTempFile("saathi_tts_", ext, context.cacheDir)
                         source.file.copyTo(copy, overwrite = true)
                         VoiceBackendResult.Success(copy)
                     }
                     is TtsAudioSource.ProgressiveStream -> {
-                        val outFile = File.createTempFile("saathi_tts_", ".mp3", context.cacheDir)
+                        val ext = audioExtensionForContentType(source.contentType)
+                        val outFile = File.createTempFile("saathi_tts_", ext, context.cacheDir)
                         try {
                             val collected = java.io.ByteArrayOutputStream()
                             collected.write(source.initialBytes)
@@ -659,7 +687,7 @@ class VoiceBackendClient(
             val request = Request.Builder()
                 .url(endpoint)
                 .withStandaloneClientHeaders()
-                .addHeader("Accept", "audio/mpeg")
+                .addHeader("Accept", "audio/wav, audio/mpeg;q=0.9, audio/*;q=0.8")
                 .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
@@ -729,12 +757,13 @@ class VoiceBackendClient(
     private fun friendlyHttpErrorMessage(code: Int, rawDetail: String): String {
         val extracted = runCatching { JSONObject(rawDetail).optString("error", "") }.getOrDefault("")
         return when (code) {
+            400 -> extracted.ifBlank { "Invalid voice or language request. Check your voice settings and try again." }
             401 -> "Backend authorization failed (HTTP 401). Check your backend access token configuration."
-            422 -> extracted.ifBlank { "No ElevenLabs Voice ID is configured yet. Select or configure an Indian voice in Voice Settings." }
+            422 -> extracted.ifBlank { "Selected voice could not be resolved on the TTS server. Check Voice Settings." }
             426 -> HTTPS_REQUIRED_MESSAGE
             429 -> "Voice service is busy right now (rate limit). Please try again in a few seconds."
-            503 -> extracted.ifBlank { "ElevenLabs voice service is not configured on the backend server." }
-            504 -> "Voice synthesis timed out on the server. Please try again."
+            503 -> extracted.ifBlank { "Self-hosted VEXYL-TTS service is unavailable right now. Gemini text chat still works." }
+            504 -> "Voice synthesis timed out on the TTS server. Please try again."
             else -> extracted.ifBlank { "Couldn't generate voice audio right now. Please try again." }
         }
     }
@@ -770,11 +799,15 @@ class VoiceBackendClient(
         return entry.file
     }
 
-    private fun persistToCacheFile(key: String, bytes: ByteArray): File? {
+    private fun audioExtensionForContentType(contentType: String): String =
+        if (contentType.contains("mpeg", ignoreCase = true) || contentType.contains("mp3", ignoreCase = true)) ".mp3" else ".wav"
+
+    private fun persistToCacheFile(key: String, bytes: ByteArray, contentType: String = "audio/wav"): File? {
         if (bytes.isEmpty() || bytes.size > MAX_CACHED_CLIP_BYTES) return null
         return runCatching {
             pruneCacheIfNeeded()
-            val file = File(ttsCacheDir, "${key.take(24)}.mp3")
+            val ext = audioExtensionForContentType(contentType)
+            val file = File(ttsCacheDir, "${key.take(24)}$ext")
             FileOutputStream(file).use { it.write(bytes) }
             recentCacheIndex[key] = CacheEntry(file = file, createdAtMs = System.currentTimeMillis())
             file
@@ -796,7 +829,7 @@ class VoiceBackendClient(
         val trimmed = baseUrl.trim().trimEnd('/')
         if (trimmed.isBlank()) {
             return@withContext VoiceBackendResult.NotConfigured(
-                "ElevenLabs Scribe requires your secure backend URL. Configure it in Voice Settings or switch to Device Speech Recognition."
+                "Self-hosted Cloud STT requires your secure backend URL. Configure it in Voice Settings or use Device Speech Recognition."
             )
         }
         val cleanUrl = validateBackendUrl(trimmed)
@@ -862,9 +895,9 @@ class VoiceBackendClient(
                     401 -> "Backend authorization failed (HTTP 401). Check your backend access token configuration."
                     426 -> HTTPS_REQUIRED_MESSAGE
                     429 -> "Speech recognition is busy right now (rate limit). Please try again in a few seconds."
-                    503 -> "ElevenLabs speech recognition is not configured on the backend server."
+                    503 -> "Self-hosted cloud STT is not configured on the backend. Use Device Speech Recognition in Voice Settings."
                     504 -> "Speech recognition timed out on the server. Please try again."
-                    else -> "Scribe speech recognition failed right now. Please try again or use Text Chat."
+                    else -> "Cloud speech recognition failed right now. Please try again or use Device Speech Recognition."
                 }
                 return VoiceBackendResult.Error(friendlyMsg)
             } catch (e: CancellationException) {
@@ -877,18 +910,18 @@ class VoiceBackendClient(
                 }
                 if (attempt < MAX_STT_RETRIES) {
                     val waitMs = computeRetryDelayMs(attempt, null)
-                    Log.w(TAG, "Scribe STT IO failure (${e.javaClass.simpleName}); retrying attempt=${attempt + 1} in ${waitMs}ms")
+                    Log.w(TAG, "Cloud STT IO failure (${e.javaClass.simpleName}); retrying attempt=${attempt + 1} in ${waitMs}ms")
                     attempt++
                     delay(waitMs)
                     continue
                 }
-                Log.e(TAG, "Scribe STT request failed", e)
+                Log.e(TAG, "Cloud STT request failed", e)
                 return VoiceBackendResult.Error(
-                    "Speech recognition couldn't reach your voice backend. Check your connection or switch to Text Chat."
+                    "Speech recognition couldn't reach your voice backend. Check your connection or switch to Device Speech Recognition."
                 )
             } catch (e: Exception) {
                 if (activeSttCall === call) activeSttCall = null
-                Log.e(TAG, "Scribe STT request failed", e)
+                Log.e(TAG, "Cloud STT request failed", e)
                 return VoiceBackendResult.Error(
                     "Speech recognition couldn't reach your voice backend. Please try again."
                 )
@@ -899,7 +932,7 @@ class VoiceBackendClient(
     private fun parseBackendVoicesPayload(raw: String): BackendVoicesPayload {
         val json = JSONObject(raw)
         val ttsModel = json.optString("ttsModel", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
-        val sttModel = json.optString("sttModel", "scribe_v3_live")
+        val sttModel = json.optString("sttModel", "device-android-speech")
         val arr = json.optJSONArray("voices")
         val list = buildList {
             if (arr != null) {

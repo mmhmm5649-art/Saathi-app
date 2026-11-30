@@ -73,7 +73,7 @@ data class CompanionUiState(
     val previewingVoiceId: String? = null,
     val availableVoices: List<ElevenLabsVoiceOption> = SaathiVoiceCatalog.voices,
     val activeTtsModel: String = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
-    val activeSttModel: String = "scribe_v3_live",
+    val activeSttModel: String = "device-android-speech",
     val voiceLibraryCandidates: List<VoiceLibraryCandidate> = emptyList(),
     val isSearchingLibrary: Boolean = false,
     val isSavingBackendVoice: Boolean = false,
@@ -202,7 +202,7 @@ class SaathiViewModel(
                             it.copy(
                                 availableVoices = SaathiVoiceCatalog.voices,
                                 activeTtsModel = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
-                                activeSttModel = "scribe_v3_live"
+                                activeSttModel = "device-android-speech"
                             )
                         }
                     }
@@ -558,7 +558,7 @@ class SaathiViewModel(
                     it.copy(
                         voiceSessionState = VoiceSessionState.ERROR,
                         audioAmplitude = 0.08f,
-                        errorMessage = "ElevenLabs Scribe v3 Live requires your Voice Backend URL. Configure it in Voice Settings or switch to Device Speech Recognition."
+                        errorMessage = "Self-hosted Cloud STT requires your Voice Backend URL. Configure it in Voice Settings or switch to Device Speech Recognition."
                     )
                 }
                 return
@@ -1616,7 +1616,7 @@ class SaathiViewModel(
         val url = preferences.value.voiceBackendUrl.trim()
         if (url.isBlank()) {
             _uiState.update {
-                it.copy(voiceBackendNotice = "Enter and test your Voice Backend URL first to browse the ElevenLabs Indian Voice Library.")
+                it.copy(voiceBackendNotice = "Enter and test your Voice Backend URL first to browse open-source VEXYL-TTS speakers.")
             }
             return
         }

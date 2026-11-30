@@ -550,7 +550,7 @@ class SaathiAiRepository internal constructor(
                   * Casual reaction: "Arey, cheppu ra! Em ayindi? 😄"
                   * Short natural reactions when fitting: "Avunaa?", "Haha nijamga?", "Ade kada ra!", "Cheppu, vintunna."
                   * Empathetic / serious / upset: "Ayyo... em ayindi ra? Nemmadiga cheppu, nenu vintunnanu."
-                - Use clear phonetic Roman Telugu spelling with natural commas and occasional ellipses (...) so ElevenLabs Telugu TTS pronounces every word smoothly.
+                - Use clear phonetic Roman Telugu spelling with natural commas and occasional ellipses (...) so Telugu TTS pronounces every word smoothly.
                 - Do NOT switch into Hindi or full English sentences unless the user explicitly asks.
             """.trimIndent()
             SaathiLanguage.HINDI -> """

@@ -58,27 +58,30 @@ function createApp({
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
     const forceRefresh = String(req.query.refresh || "").toLowerCase() === "true";
-    const [config, elevenAuth] = await Promise.all([
-      voiceService.getConfiguredVoices(),
-      voiceService.checkElevenLabsAuth({ forceRefresh }),
+    const [config, ttsHealth] = await Promise.all([
+      voiceService.getPublicConfiguredVoices(),
+      voiceService.checkTtsHealth({ forceRefresh }),
     ]);
-    const femaleConfigured = Boolean(config.voices.find((v) => v.slot === "female")?.voiceId);
-    const maleConfigured = Boolean(config.voices.find((v) => v.slot === "male")?.voiceId);
+    const femaleReady = Boolean(ttsHealth.configured);
+    const maleReady = Boolean(ttsHealth.configured);
     res.json({
       ok: true,
       service: "saathi-companion-backend",
       geminiConfigured: Boolean(geminiService.getApiKey()),
       geminiPrimaryModel: geminiService.getPrimaryModel(),
       geminiFallbackModel: geminiService.getFallbackModel(),
-      elevenLabsConfigured: elevenAuth.configured,
-      elevenLabsAuthenticated: elevenAuth.authenticated,
-      elevenLabsStatusMessage: elevenAuth.authenticated
-        ? "ElevenLabs API authenticated"
-        : (elevenAuth.error || "ElevenLabs API not verified"),
+      ttsProvider: config.ttsProvider,
       ttsModel: config.ttsModel,
+      modelRepo: config.modelRepo,
+      ttsLicense: config.license,
+      ttsConfigured: ttsHealth.configured,
+      ttsReachable: ttsHealth.reachable,
+      ttsDevice: ttsHealth.device,
+      ttsStatusMessage: ttsHealth.reachable
+        ? `Self-hosted VEXYL-TTS ready (${ttsHealth.model})`
+        : (ttsHealth.error || "Self-hosted VEXYL-TTS is not reachable"),
       sttModel: config.sttModel,
-      elevenV4TurboAvailable: elevenAuth.authenticated && elevenAuth.models.includes("eleven_v4_turbo"),
-      voicesReady: { female: femaleConfigured, male: maleConfigured },
+      voicesReady: { female: femaleReady, male: maleReady },
       supportedLanguages: config.supportedLanguages,
     });
   });
@@ -101,7 +104,7 @@ function createApp({
     };
   }
 
-  // Authenticated live ElevenLabs voice connection test (verifies API key, Male/Female Voice IDs & real TTS audio)
+  // Live self-hosted VEXYL-TTS voice connection test (verifies reachability, Male/Female speakers & real WAV audio)
   async function handleVoiceConnectionTest(req, res) {
     const { signal, cleanup } = createRequestAbortController(req, res);
     try {
@@ -241,27 +244,29 @@ function createApp({
     }
   });
 
-  // Return sanitized backend-configured Male & Female Indian voice slots (never expose raw Voice IDs)
-  app.get("/v1/voices", verifyRequestSecurity, configRateLimit, async (_req, res) => {
-    const config = await voiceService.getPublicConfiguredVoices();
+  // Return sanitized open-source VEXYL-TTS Male & Female voice slots (language-aware via optional ?lang=)
+  app.get("/v1/voices", verifyRequestSecurity, configRateLimit, async (req, res) => {
+    const lang = String(req.query.lang || "te").trim();
+    const config = await voiceService.getPublicConfiguredVoices(lang);
     res.json(config);
   });
 
-  // Search natural Indian voices directly from the ElevenLabs Voice Library & account voices
+  // List verified open-source Indian & English speakers supported by VEXYL-TTS / Indic Parler-TTS
   app.get("/v1/voices/library", verifyRequestSecurity, configRateLimit, async (req, res) => {
-    if (!voiceService.getApiKey()) {
-      return res.status(503).json({ error: "ELEVENLABS_API_KEY is not configured on the server." });
-    }
     const gender = String(req.query.gender || "").toLowerCase();
     const search = String(req.query.search || "");
-    const result = await voiceService.fetchIndianVoiceLibrary({ gender, search });
+    const language = String(req.query.lang || req.query.language || "");
+    const result = await voiceService.fetchIndianVoiceLibrary({ gender, search, language });
     res.json(result);
   });
 
-  // Update backend runtime configuration for Male/Female Voice IDs or TTS/STT models (returns sanitized config)
+  // Update backend runtime preferred Male/Female verified speaker name (returns sanitized config)
   app.post("/v1/voices/config", verifyRequestSecurity, configRateLimit, async (req, res) => {
     const updated = await voiceService.updateVoiceConfig(req.body || {});
-    res.json(voiceService.toPublicVoiceConfig(updated));
+    if (!updated.ok) {
+      return res.status(updated.status || 400).json({ error: updated.error });
+    }
+    res.json(voiceService.toPublicVoiceConfig(updated.config));
   });
 
   async function handleTtsStream(req, res, isPreview = false) {
@@ -298,10 +303,14 @@ function createApp({
         return res.status(result.status).json({ error: result.error });
       }
 
-      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Content-Type", result.contentType || "audio/wav");
       res.setHeader("Cache-Control", "no-store");
-      res.setHeader("X-Saathi-Model-Used", result.modelUsed);
+      res.setHeader("X-Saathi-Tts-Provider", result.provider || "vexyl-tts");
+      res.setHeader("X-Saathi-Model-Used", result.modelUsed || "indic-parler-tts");
       res.setHeader("X-Saathi-Voice-Slot", result.voiceSlot || (String(voiceSlot).toLowerCase() === "male" ? "male" : "female"));
+      if (result.speaker) {
+        res.setHeader("X-Saathi-Speaker", result.speaker);
+      }
       res.setHeader("X-Saathi-Language", result.languageCode);
 
       const reader = result.body.getReader();
@@ -333,11 +342,11 @@ function createApp({
     }
   }
 
-  // Stream natural conversational speech (Eleven v4 Turbo primary with graceful fallback)
+  // Stream natural conversational speech via self-hosted VEXYL-TTS (ai4bharat/indic-parler-tts)
   app.post("/v1/tts/stream", verifyRequestSecurity, voiceRateLimit, (req, res) => handleTtsStream(req, res, false));
   app.post("/v1/tts/preview", verifyRequestSecurity, voiceRateLimit, (req, res) => handleTtsStream(req, res, true));
 
-  // Speech-to-text via ElevenLabs Scribe v3 Live (with graceful fallback to scribe_v3/v2/v1)
+  // Optional self-hosted Speech-to-Text endpoint (SAATHI uses Android Device SpeechRecognizer by default)
   app.post("/v1/stt", verifyRequestSecurity, voiceRateLimit, upload.single("audio"), async (req, res) => {
     if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
       return res.status(400).json({ error: "audio file is required" });
@@ -404,9 +413,9 @@ app.createApp = createApp;
 if (require.main === module) {
   app.listen(PORT, () => {
     const geminiSet = Boolean(defaultGeminiService.getApiKey());
-    const elevenSet = Boolean(defaultVoiceService.getApiKey());
+    const vexylTtsSet = Boolean(defaultVoiceService.getTtsBaseUrl());
     console.log(
-      `SAATHI Companion Backend listening on port ${PORT} (geminiConfigured=${geminiSet}, elevenLabsConfigured=${elevenSet})`
+      `SAATHI Companion Backend listening on port ${PORT} (geminiConfigured=${geminiSet}, vexylTtsConfigured=${vexylTtsSet})`
     );
   });
 }
