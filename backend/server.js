@@ -83,11 +83,27 @@ function createApp({
     });
   });
 
+  function createRequestAbortController(req, res) {
+    const abortController = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    req.on("aborted", onDisconnect);
+    res.on("close", onDisconnect);
+    return {
+      signal: abortController.signal,
+      cleanup() {
+        req.off("aborted", onDisconnect);
+        res.off("close", onDisconnect);
+      },
+    };
+  }
+
   // Authenticated live ElevenLabs voice connection test (verifies API key, Male/Female Voice IDs & real TTS audio)
   async function handleVoiceConnectionTest(req, res) {
-    const abortController = new AbortController();
-    const onClose = () => abortController.abort();
-    req.on("close", onClose);
+    const { signal, cleanup } = createRequestAbortController(req, res);
     try {
       const source = req.method === "GET" ? (req.query || {}) : (req.body || {});
       const voiceSlot = String(source.voiceSlot || "female").toLowerCase() === "male" ? "male" : "female";
@@ -98,276 +114,280 @@ function createApp({
         voiceSlot,
         languageCode,
         synthesizeSample,
-        signal: abortController.signal,
+        signal,
       });
 
-      if (abortController.signal.aborted || res.writableEnded) return;
+      if (signal.aborted || res.writableEnded) return;
       if (!result.ok) {
         return res.status(result.status || 502).json(result);
       }
       return res.json(result);
     } catch (err) {
-      if (!abortController.signal.aborted) {
+      if (!signal.aborted) {
         console.error("Voice connection test error:", err.message || "unknown error");
       }
       if (!res.headersSent) {
         return res.status(500).json({ ok: false, authenticated: false, error: "Voice connection test failed." });
       }
     } finally {
-      req.off("close", onClose);
+      cleanup();
     }
   }
 
   app.get("/v1/health/voice", verifyRequestSecurity, configRateLimit, handleVoiceConnectionTest);
   app.post("/v1/voice/test", verifyRequestSecurity, configRateLimit, handleVoiceConnectionTest);
 
-// Stream human-to-human Gemini companion replies via Server-Sent Events (SSE)
-app.post("/v1/chat/stream", verifyRequestSecurity, chatRateLimit, async (req, res) => {
-  const validation = validateChatPayload(req.body);
-  if (!validation.ok) {
-    return res.status(400).json({ error: validation.error });
-  }
-
-  const abortController = new AbortController();
-  const onClose = () => abortController.abort();
-  req.on("close", onClose);
-
-  let sseStarted = false;
-  const ensureSseHeaders = () => {
-    if (sseStarted || res.headersSent) return;
-    sseStarted = true;
-    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-  };
-
-  try {
-    const {
-      systemInstruction = "",
-      history = [],
-      userMessage = "",
-      maxOutputTokens = 384,
-      modelName = "",
-      thinkingLevel = "LOW",
-    } = req.body || {};
-
-    const result = await geminiService.streamConversation({
-      systemInstruction,
-      history,
-      userMessage,
-      maxOutputTokens,
-      modelName,
-      thinkingLevel,
-      signal: abortController.signal,
-      onChunk: (piece) => {
-        if (abortController.signal.aborted || res.writableEnded) return;
-        ensureSseHeaders();
-        res.write(`data: ${JSON.stringify({ text: piece })}\n\n`);
-      },
-    });
-
-    if (abortController.signal.aborted || res.writableEnded) {
-      return;
+  // Stream human-to-human Gemini companion replies via Server-Sent Events (SSE)
+  app.post("/v1/chat/stream", verifyRequestSecurity, chatRateLimit, async (req, res) => {
+    const validation = validateChatPayload(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
     }
 
-    if (!result.ok) {
-      if (!sseStarted && !res.headersSent) {
+    const { signal, cleanup } = createRequestAbortController(req, res);
+
+    let sseStarted = false;
+    const ensureSseHeaders = () => {
+      if (sseStarted || res.headersSent) return;
+      sseStarted = true;
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.flushHeaders?.();
+    };
+
+    try {
+      const {
+        systemInstruction = "",
+        history = [],
+        userMessage = "",
+        maxOutputTokens = 384,
+        modelName = "",
+        thinkingLevel = "LOW",
+      } = req.body || {};
+
+      const result = await geminiService.streamConversation({
+        systemInstruction,
+        history,
+        userMessage,
+        maxOutputTokens,
+        modelName,
+        thinkingLevel,
+        signal,
+        onChunk: (piece) => {
+          if (signal.aborted || res.writableEnded) return;
+          ensureSseHeaders();
+          res.write(`data: ${JSON.stringify({ text: piece })}\n\n`);
+        },
+      });
+
+      if (signal.aborted || res.writableEnded) {
+        return;
+      }
+
+      if (!result.ok) {
+        if (!sseStarted && !res.headersSent) {
+          return res.status(result.status).json({ error: result.error });
+        }
+        res.write(`data: ${JSON.stringify({ error: result.error })}\n\n`);
+        return res.end();
+      }
+
+      ensureSseHeaders();
+      res.write(`data: ${JSON.stringify({ done: true, modelUsed: result.modelUsed })}\n\n`);
+      res.end();
+    } catch (err) {
+      if (!signal.aborted) {
+        console.error("Gemini chat proxy error:", err.message || err);
+      }
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Internal Gemini proxy error." });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  // Structured JSON memory candidate extraction via Gemini
+  app.post("/v1/memory/extract", verifyRequestSecurity, chatRateLimit, async (req, res) => {
+    const validation = validateMemoryPayload(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const { signal, cleanup } = createRequestAbortController(req, res);
+
+    try {
+      const result = await geminiService.extractMemoryCandidate({
+        prompt: req.body.prompt,
+        signal,
+      });
+      if (signal.aborted || res.writableEnded) return;
+      if (!result.ok) {
         return res.status(result.status).json({ error: result.error });
       }
-      res.write(`data: ${JSON.stringify({ error: result.error })}\n\n`);
-      return res.end();
-    }
-
-    ensureSseHeaders();
-    res.write(`data: ${JSON.stringify({ done: true, modelUsed: result.modelUsed })}\n\n`);
-    res.end();
-  } catch (err) {
-    if (!abortController.signal.aborted) {
-      console.error("Gemini chat proxy error:", err.message || err);
-    }
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Internal Gemini proxy error." });
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-  } finally {
-    req.off("close", onClose);
-  }
-});
-
-// Structured JSON memory candidate extraction via Gemini
-app.post("/v1/memory/extract", verifyRequestSecurity, chatRateLimit, async (req, res) => {
-  const validation = validateMemoryPayload(req.body);
-  if (!validation.ok) {
-    return res.status(400).json({ error: validation.error });
-  }
-
-  const abortController = new AbortController();
-  const onClose = () => abortController.abort();
-  req.on("close", onClose);
-
-  try {
-    const result = await geminiService.extractMemoryCandidate({
-      prompt: req.body.prompt,
-      signal: abortController.signal,
-    });
-    if (abortController.signal.aborted || res.writableEnded) return;
-    if (!result.ok) {
-      return res.status(result.status).json({ error: result.error });
-    }
-    res.json(result.suggestion);
-  } catch (err) {
-    if (!abortController.signal.aborted) {
-      console.error("Memory extraction error:", err.message || err);
-    }
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Internal memory extraction error." });
-    }
-  } finally {
-    req.off("close", onClose);
-  }
-});
-
-// Return sanitized backend-configured Male & Female Indian voice slots (never expose raw Voice IDs)
-app.get("/v1/voices", verifyRequestSecurity, configRateLimit, async (_req, res) => {
-  const config = await voiceService.getPublicConfiguredVoices();
-  res.json(config);
-});
-
-// Search natural Indian voices directly from the ElevenLabs Voice Library & account voices
-app.get("/v1/voices/library", verifyRequestSecurity, configRateLimit, async (req, res) => {
-  if (!voiceService.getApiKey()) {
-    return res.status(503).json({ error: "ELEVENLABS_API_KEY is not configured on the server." });
-  }
-  const gender = String(req.query.gender || "").toLowerCase();
-  const search = String(req.query.search || "");
-  const result = await voiceService.fetchIndianVoiceLibrary({ gender, search });
-  res.json(result);
-});
-
-// Update backend runtime configuration for Male/Female Voice IDs or TTS/STT models (returns sanitized config)
-app.post("/v1/voices/config", verifyRequestSecurity, configRateLimit, async (req, res) => {
-  const updated = await voiceService.updateVoiceConfig(req.body || {});
-  res.json(voiceService.toPublicVoiceConfig(updated));
-});
-
-async function handleTtsStream(req, res, isPreview = false) {
-  const abortController = new AbortController();
-  const onClose = () => abortController.abort();
-  req.on("close", onClose);
-
-  try {
-    const {
-      text,
-      voiceSlot = "female",
-      voiceId = "",
-      modelId = "",
-      languageCode = "en",
-      speed = 1.0,
-      expressive = true,
-    } = req.body || {};
-
-    const result = await voiceService.synthesizeSpeech({
-      text,
-      voiceSlot,
-      voiceId,
-      modelId,
-      languageCode,
-      speed,
-      expressive,
-      isPreview,
-      signal: abortController.signal,
-    });
-
-    if (abortController.signal.aborted || res.writableEnded) {
-      return;
-    }
-
-    if (!result.ok) {
-      return res.status(result.status).json({ error: result.error });
-    }
-
-    res.setHeader("Content-Type", "audio/mpeg");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Transfer-Encoding", "chunked");
-    res.setHeader("X-Saathi-Model-Used", result.modelUsed);
-    res.setHeader("X-Saathi-Voice-Slot", result.voiceSlot || (String(voiceSlot).toLowerCase() === "male" ? "male" : "female"));
-    res.setHeader("X-Saathi-Language", result.languageCode);
-
-    const reader = result.body.getReader();
-    while (true) {
-      if (abortController.signal.aborted) {
-        await reader.cancel().catch(() => {});
-        break;
+      res.json(result.suggestion);
+    } catch (err) {
+      if (!signal.aborted) {
+        console.error("Memory extraction error:", err.message || err);
       }
-      const { done, value } = await reader.read();
-      if (done) break;
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Internal memory extraction error." });
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  // Return sanitized backend-configured Male & Female Indian voice slots (never expose raw Voice IDs)
+  app.get("/v1/voices", verifyRequestSecurity, configRateLimit, async (_req, res) => {
+    const config = await voiceService.getPublicConfiguredVoices();
+    res.json(config);
+  });
+
+  // Search natural Indian voices directly from the ElevenLabs Voice Library & account voices
+  app.get("/v1/voices/library", verifyRequestSecurity, configRateLimit, async (req, res) => {
+    if (!voiceService.getApiKey()) {
+      return res.status(503).json({ error: "ELEVENLABS_API_KEY is not configured on the server." });
+    }
+    const gender = String(req.query.gender || "").toLowerCase();
+    const search = String(req.query.search || "");
+    const result = await voiceService.fetchIndianVoiceLibrary({ gender, search });
+    res.json(result);
+  });
+
+  // Update backend runtime configuration for Male/Female Voice IDs or TTS/STT models (returns sanitized config)
+  app.post("/v1/voices/config", verifyRequestSecurity, configRateLimit, async (req, res) => {
+    const updated = await voiceService.updateVoiceConfig(req.body || {});
+    res.json(voiceService.toPublicVoiceConfig(updated));
+  });
+
+  async function handleTtsStream(req, res, isPreview = false) {
+    const { signal, cleanup } = createRequestAbortController(req, res);
+
+    try {
+      const {
+        text,
+        voiceSlot = "female",
+        voiceId = "",
+        modelId = "",
+        languageCode = "en",
+        speed = 1.0,
+        expressive = true,
+      } = req.body || {};
+
+      const result = await voiceService.synthesizeSpeech({
+        text,
+        voiceSlot,
+        voiceId,
+        modelId,
+        languageCode,
+        speed,
+        expressive,
+        isPreview,
+        signal,
+      });
+
+      if (signal.aborted || res.writableEnded) {
+        return;
+      }
+
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Saathi-Model-Used", result.modelUsed);
+      res.setHeader("X-Saathi-Voice-Slot", result.voiceSlot || (String(voiceSlot).toLowerCase() === "male" ? "male" : "female"));
+      res.setHeader("X-Saathi-Language", result.languageCode);
+
+      const reader = result.body.getReader();
+      while (true) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!res.writableEnded) {
+          res.write(Buffer.from(value));
+        }
+      }
       if (!res.writableEnded) {
-        res.write(Buffer.from(value));
+        res.end();
       }
+    } catch (err) {
+      if (!signal.aborted) {
+        console.error("TTS proxy error:", err.message || err);
+      }
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Internal TTS proxy error" });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      cleanup();
     }
-    if (!res.writableEnded) {
-      res.end();
-    }
-  } catch (err) {
-    if (!abortController.signal.aborted) {
-      console.error("TTS proxy error:", err.message || err);
-    }
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Internal TTS proxy error" });
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-  } finally {
-    req.off("close", onClose);
   }
-}
 
-// Stream natural conversational speech (Eleven v4 Turbo primary with graceful fallback)
-app.post("/v1/tts/stream", verifyRequestSecurity, voiceRateLimit, (req, res) => handleTtsStream(req, res, false));
-app.post("/v1/tts/preview", verifyRequestSecurity, voiceRateLimit, (req, res) => handleTtsStream(req, res, true));
+  // Stream natural conversational speech (Eleven v4 Turbo primary with graceful fallback)
+  app.post("/v1/tts/stream", verifyRequestSecurity, voiceRateLimit, (req, res) => handleTtsStream(req, res, false));
+  app.post("/v1/tts/preview", verifyRequestSecurity, voiceRateLimit, (req, res) => handleTtsStream(req, res, true));
 
-// Speech-to-text via ElevenLabs Scribe v3 Live (with graceful fallback to scribe_v3/v2/v1)
-app.post("/v1/stt", verifyRequestSecurity, voiceRateLimit, upload.single("audio"), async (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: "audio file is required" });
-  }
-  const abortController = new AbortController();
-  const onClose = () => abortController.abort();
-  req.on("close", onClose);
+  // Speech-to-text via ElevenLabs Scribe v3 Live (with graceful fallback to scribe_v3/v2/v1)
+  app.post("/v1/stt", verifyRequestSecurity, voiceRateLimit, upload.single("audio"), async (req, res) => {
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({ error: "audio file is required" });
+    }
+    const { signal, cleanup } = createRequestAbortController(req, res);
 
-  try {
-    const result = await voiceService.transcribeAudio({
-      audioBuffer: req.file.buffer,
-      mimetype: req.file.mimetype || "audio/wav",
-      originalname: req.file.originalname || "speech.wav",
-      languageCode: req.body?.languageCode,
-      modelId: req.body?.modelId,
-      signal: abortController.signal,
-    });
-    if (abortController.signal.aborted || res.writableEnded) {
-      return;
+    try {
+      const result = await voiceService.transcribeAudio({
+        audioBuffer: req.file.buffer,
+        mimetype: req.file.mimetype || "audio/wav",
+        originalname: req.file.originalname || "speech.wav",
+        languageCode: req.body?.languageCode,
+        modelId: req.body?.modelId,
+        signal,
+      });
+      if (signal.aborted || res.writableEnded) {
+        return;
+      }
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+      res.json({
+        text: result.text,
+        modelUsed: result.modelUsed,
+        languageCode: result.languageCode,
+      });
+    } catch (err) {
+      if (!signal.aborted) {
+        console.error("STT proxy error:", err.message || err);
+      }
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Internal STT proxy error" });
+      }
+    } finally {
+      cleanup();
     }
-    if (!result.ok) {
-      return res.status(result.status).json({ error: result.error });
+  });
+
+  // Return clean JSON errors for Multer upload limits and malformed JSON payloads
+  app.use((err, _req, res, next) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      const status = err.code === "LIMIT_FILE_SIZE" ? 413 : 400;
+      return res.status(status).json({ error: err.message || "Invalid audio upload." });
     }
-    res.json({
-      text: result.text,
-      modelUsed: result.modelUsed,
-      languageCode: result.languageCode,
-    });
-  } catch (err) {
-    if (!abortController.signal.aborted) {
-      console.error("STT proxy error:", err.message || err);
+    if (err.type === "entity.parse.failed") {
+      return res.status(400).json({ error: "Invalid JSON payload." });
     }
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Internal STT proxy error" });
-    }
-  } finally {
-    req.off("close", onClose);
-  }
-});
+    return next(err);
+  });
 
   return app;
 }

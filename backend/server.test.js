@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createVoiceService, extractElevenLabsVoiceId } = require("./voiceService");
+const { createSecurityMiddleware } = require("./securityMiddleware");
 
 function makeTempConfigPath() {
   return path.join(os.tmpdir(), `saathi-voice-test-${Date.now()}-${Math.random()}.json`);
@@ -530,6 +531,32 @@ test("standalone securityMiddleware enforces rate limiting, optional access toke
   assert.equal(validateMemoryPayload({ prompt: "User shared a long-term hobby preference." }).ok, true);
 });
 
+async function startLocalTestServer(app) {
+  const server = await new Promise((resolve, reject) => {
+    const s = app.listen(0, "127.0.0.1");
+    s.once("listening", () => resolve(s));
+    s.once("error", reject);
+  });
+  server.keepAliveTimeout = 1000;
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  return {
+    baseUrl,
+    async close() {
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+  return fetch(url, {
+    ...options,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 test("Public voice config and authenticated voice connection test never expose ELEVENLABS_API_KEY or raw Male/Female Voice IDs", async () => {
   const cfgPath = makeTempConfigPath();
 
@@ -560,6 +587,9 @@ test("Public voice config and authenticated voice connection test never expose E
             controller.close();
           },
         }), { status: 200 });
+      }
+      if (url.endsWith("/v1/speech-to-text")) {
+        return new Response(JSON.stringify({ text: "Ela unnav ra?", language_code: "te" }), { status: 200 });
       }
       return new Response("Not found", { status: 404 });
     },
@@ -613,10 +643,11 @@ test("Public voice config and authenticated voice connection test never expose E
       assert.ok(!testText.includes(secretMaleId));
     }
 
-    // 5. If express is installed, also verify live Express HTTP endpoints & headers end-to-end
+    // 5. Verify live local Express HTTP endpoints, headers, voice test, and Multer 2.x STT upload end-to-end
     let expressAvailable = false;
     try {
       require.resolve("express");
+      require.resolve("multer");
       expressAvailable = true;
     } catch {}
 
@@ -624,17 +655,47 @@ test("Public voice config and authenticated voice connection test never expose E
       const { createApp } = require("./server");
       const { createGeminiService } = require("./geminiService");
       const mockGeminiService = createGeminiService({ env: { GEMINI_API_KEY: "test_gemini_secret" } });
-      const testApp = createApp({ voiceService: mockVoiceService, geminiService: mockGeminiService });
-      const server = await new Promise((resolve) => {
-        const s = testApp.listen(0, "127.0.0.1", () => resolve(s));
+      const testApp = createApp({
+        voiceService: mockVoiceService,
+        geminiService: mockGeminiService,
+        verifyRequestSecurity: createSecurityMiddleware({
+          getAccessToken: () => "",
+          requireHttps: () => true,
+        }),
       });
-      const base = `http://127.0.0.1:${server.address().port}`;
+      const local = await startLocalTestServer(testApp);
       try {
-        const healthText = await (await fetch(`${base}/health?refresh=true`)).text();
+        // Health endpoint
+        const healthHttp = await fetchWithTimeout(`${local.baseUrl}/health?refresh=true`);
+        assert.equal(healthHttp.status, 200);
+        const healthText = await healthHttp.text();
         assert.ok(!healthText.includes(secretApiKey) && !healthText.includes(secretFemaleId) && !healthText.includes(secretMaleId));
-        const voicesText = await (await fetch(`${base}/v1/voices`)).text();
-        assert.ok(!voicesText.includes(secretFemaleId) && !voicesText.includes(secretMaleId));
-        const ttsHttp = await fetch(`${base}/v1/tts/stream`, {
+        const healthJson = JSON.parse(healthText);
+        assert.equal(healthJson.elevenLabsAuthenticated, true);
+        assert.deepEqual(healthJson.voicesReady, { female: true, male: true });
+
+        // Public voices endpoint
+        const voicesHttp = await fetchWithTimeout(`${local.baseUrl}/v1/voices`);
+        assert.equal(voicesHttp.status, 200);
+        const voicesText = await voicesHttp.text();
+        assert.ok(!voicesText.includes(secretApiKey) && !voicesText.includes(secretFemaleId) && !voicesText.includes(secretMaleId));
+
+        // Authenticated voice connection test endpoint
+        const voiceTestHttp = await fetchWithTimeout(`${local.baseUrl}/v1/voice/test`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ voiceSlot: "male", languageCode: "te", synthesizeSample: true }),
+        });
+        assert.equal(voiceTestHttp.status, 200);
+        const voiceTestText = await voiceTestHttp.text();
+        assert.ok(!voiceTestText.includes(secretApiKey) && !voiceTestText.includes(secretFemaleId) && !voiceTestText.includes(secretMaleId));
+        const voiceTestJson = JSON.parse(voiceTestText);
+        assert.equal(voiceTestJson.ok, true);
+        assert.equal(voiceTestJson.authenticated, true);
+        assert.ok(voiceTestJson.audioBytes > 0);
+
+        // Streaming TTS endpoint
+        const ttsHttp = await fetchWithTimeout(`${local.baseUrl}/v1/tts/stream`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text: "Ela unnav ra?", voiceSlot: "male", languageCode: "te" }),
@@ -642,8 +703,24 @@ test("Public voice config and authenticated voice connection test never expose E
         assert.equal(ttsHttp.status, 200);
         assert.equal(ttsHttp.headers.get("x-saathi-voice-slot"), "male");
         assert.equal(ttsHttp.headers.get("x-saathi-voice-id"), null);
+        const ttsBytes = new Uint8Array(await ttsHttp.arrayBuffer());
+        assert.ok(ttsBytes.length > 0);
+        const allHeadersText = JSON.stringify(Object.fromEntries(ttsHttp.headers.entries()));
+        assert.ok(!allHeadersText.includes(secretApiKey) && !allHeadersText.includes(secretFemaleId) && !allHeadersText.includes(secretMaleId));
+
+        // Multer 2.x multipart audio upload endpoint (/v1/stt)
+        const formData = new FormData();
+        formData.append("audio", new Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00])], { type: "audio/wav" }), "speech.wav");
+        formData.append("languageCode", "te");
+        const sttHttp = await fetchWithTimeout(`${local.baseUrl}/v1/stt`, {
+          method: "POST",
+          body: formData,
+        });
+        assert.equal(sttHttp.status, 200);
+        const sttJson = await sttHttp.json();
+        assert.equal(sttJson.text, "Ela unnav ra?");
       } finally {
-        await new Promise((resolve) => server.close(resolve));
+        await local.close();
       }
     }
   } finally {
@@ -663,19 +740,61 @@ test("health check and voice connection test honestly report failure when Eleven
     fetchImpl: async () => new Response(JSON.stringify({ detail: { message: "Invalid API key" } }), { status: 401 }),
   });
 
-  const auth = await badService.checkElevenLabsAuth({ forceRefresh: true });
-  assert.equal(auth.configured, true);
-  assert.equal(auth.authenticated, false);
-  assert.equal(auth.status, 401);
+  try {
+    const auth = await badService.checkElevenLabsAuth({ forceRefresh: true });
+    assert.equal(auth.configured, true);
+    assert.equal(auth.authenticated, false);
+    assert.equal(auth.status, 401);
 
-  const connTest = await badService.testVoiceConnection({ voiceSlot: "female", languageCode: "te" });
-  assert.equal(connTest.ok, false);
-  assert.equal(connTest.authenticated, false);
-  assert.equal(connTest.status, 401);
-  assert.ok(!JSON.stringify(connTest).includes("invalid_key_123456"));
-  assert.ok(!JSON.stringify(connTest).includes("female_id_123456"));
+    const connTest = await badService.testVoiceConnection({ voiceSlot: "female", languageCode: "te" });
+    assert.equal(connTest.ok, false);
+    assert.equal(connTest.authenticated, false);
+    assert.equal(connTest.status, 401);
+    assert.ok(!JSON.stringify(connTest).includes("invalid_key_123456"));
+    assert.ok(!JSON.stringify(connTest).includes("female_id_123456"));
 
-  if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+    let expressAvailable = false;
+    try {
+      require.resolve("express");
+      expressAvailable = true;
+    } catch {}
+
+    if (expressAvailable) {
+      const { createApp } = require("./server");
+      const { createGeminiService } = require("./geminiService");
+      const testApp = createApp({
+        voiceService: badService,
+        geminiService: createGeminiService({ env: { GEMINI_API_KEY: "test_gemini_secret" } }),
+        verifyRequestSecurity: createSecurityMiddleware({
+          getAccessToken: () => "",
+          requireHttps: () => true,
+        }),
+      });
+      const local = await startLocalTestServer(testApp);
+      try {
+        const healthHttp = await fetchWithTimeout(`${local.baseUrl}/health?refresh=true`);
+        assert.equal(healthHttp.status, 200);
+        const healthText = await healthHttp.text();
+        assert.ok(!healthText.includes("invalid_key_123456") && !healthText.includes("female_id_123456"));
+        const healthJson = JSON.parse(healthText);
+        assert.equal(healthJson.elevenLabsAuthenticated, false);
+        assert.equal(healthJson.elevenV4TurboAvailable, false);
+
+        const voiceTestHttp = await fetchWithTimeout(`${local.baseUrl}/v1/voice/test`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ voiceSlot: "female", languageCode: "te" }),
+        });
+        assert.equal(voiceTestHttp.status, 401);
+        const voiceTestText = await voiceTestHttp.text();
+        assert.ok(!voiceTestText.includes("invalid_key_123456") && !voiceTestText.includes("female_id_123456"));
+      } finally {
+        await local.close();
+      }
+    }
+  } finally {
+    if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+  }
 });
 
 if (process.env.ELEVENLABS_API_KEY) {
