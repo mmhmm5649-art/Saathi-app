@@ -11,16 +11,25 @@ This lightweight Express service keeps your `GEMINI_API_KEY`, `ELEVENLABS_API_KE
 - **Standalone Security**: Per-IP sliding-window rate limiting, payload size & schema validation, hardened response headers, optional `REQUIRE_HTTPS=true`, and optional shared `SAATHI_BACKEND_ACCESS_TOKEN`.
 
 ## Endpoints
-- `GET /health` -> Gemini + ElevenLabs readiness, models, and voice slot status
+- `GET /health` -> Gemini + authenticated ElevenLabs readiness, models, and Male/Female voice slot status (never exposes raw Voice IDs or keys)
+- `POST /v1/voice/test` (and `GET /v1/health/voice`) -> Live authenticated ElevenLabs verification: validates API key, verifies Male & Female Voice IDs, and runs a real TTS synthesis test for `te` / `hi` / `en`
 - `POST /v1/chat/stream` -> SSE streaming Gemini conversation endpoint
 - `POST /v1/memory/extract` -> Structured JSON memory suggestion endpoint
-- `GET /v1/voices` -> Active Female and Male voice configuration
+- `GET /v1/voices` -> Sanitized active Female and Male voice slot metadata (Voice IDs stay strictly server-side)
 - `GET /v1/voices/library?gender=female|male&search=...` -> Search natural Indian voices in the ElevenLabs Voice Library
 - `POST /v1/voices/config` -> Update backend Female/Male Voice IDs or models
 - `POST /v1/tts/stream` & `POST /v1/tts/preview` -> Stream `audio/mpeg`
 - `POST /v1/stt` -> Transcribe speech audio via Scribe
 
-## Quick Deploy (Node 20+ / Cloud Run / Render / Fly.io)
+## Quick Deploy (Render / Railway / Fly.io / Google Cloud Run)
+A production `Dockerfile` is included in `backend/`. Set these environment variables on your host:
+- `GEMINI_API_KEY`
+- `ELEVENLABS_API_KEY`
+- `ELEVENLABS_FEMALE_VOICE_ID`
+- `ELEVENLABS_MALE_VOICE_ID`
+- `REQUIRE_HTTPS=true`
+
+Local run (Node 20+):
 ```bash
 cd backend
 npm install

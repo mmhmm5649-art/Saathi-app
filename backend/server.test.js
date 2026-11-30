@@ -530,6 +530,154 @@ test("standalone securityMiddleware enforces rate limiting, optional access toke
   assert.equal(validateMemoryPayload({ prompt: "User shared a long-term hobby preference." }).ok, true);
 });
 
+test("Public voice config and authenticated voice connection test never expose ELEVENLABS_API_KEY or raw Male/Female Voice IDs", async () => {
+  const cfgPath = makeTempConfigPath();
+
+  const secretApiKey = "sk_live_super_secret_eleven_key_999";
+  const secretFemaleId = "SECRET_FEMALE_VOICE_ID_777";
+  const secretMaleId = "SECRET_MALE_VOICE_ID_888";
+
+  const mockVoiceService = createVoiceService({
+    env: {
+      ELEVENLABS_API_KEY: secretApiKey,
+      ELEVENLABS_FEMALE_VOICE_ID: secretFemaleId,
+      ELEVENLABS_MALE_VOICE_ID: secretMaleId,
+    },
+    configPath: cfgPath,
+    fetchImpl: async (url, init) => {
+      assert.equal(init.headers["xi-api-key"], secretApiKey);
+      if (url.endsWith("/v1/models")) {
+        return new Response(JSON.stringify([{ model_id: "eleven_v4_turbo" }, { model_id: "eleven_multilingual_v2" }]), { status: 200 });
+      }
+      if (url.includes(`/v1/voices/${secretFemaleId}`) || url.includes(`/v1/voices/${secretMaleId}`)) {
+        return new Response(JSON.stringify({ voice_id: "ok", name: "Verified Indian Voice" }), { status: 200 });
+      }
+      if (url.includes("/v1/text-to-speech/")) {
+        const audio = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x10, 0x20, 0x30, 0x40]);
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(audio);
+            controller.close();
+          },
+        }), { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    },
+  });
+
+  try {
+    // 1. Authenticated ElevenLabs check succeeds with real model list
+    const auth = await mockVoiceService.checkElevenLabsAuth({ forceRefresh: true });
+    assert.equal(auth.configured, true);
+    assert.equal(auth.authenticated, true);
+    assert.ok(auth.models.includes("eleven_v4_turbo"));
+
+    // 2. Public voice configuration strips raw Voice IDs while preserving configured status
+    const publicVoices = await mockVoiceService.getPublicConfiguredVoices();
+    const publicVoicesJson = JSON.stringify(publicVoices);
+    assert.equal(publicVoices.voices.length, 2);
+    assert.equal(publicVoices.voices[0].configured, true);
+    assert.equal(publicVoices.voices[1].configured, true);
+    assert.equal(publicVoices.voices[0].voiceId, undefined);
+    assert.equal(publicVoices.voices[1].voiceId, undefined);
+    assert.ok(!publicVoicesJson.includes(secretApiKey));
+    assert.ok(!publicVoicesJson.includes(secretFemaleId));
+    assert.ok(!publicVoicesJson.includes(secretMaleId));
+
+    // 3. TTS returns voiceSlot for safe response headers
+    const synthRes = await mockVoiceService.synthesizeSpeech({
+      text: "Ela unnav ra?",
+      voiceSlot: "male",
+      languageCode: "te",
+    });
+    assert.equal(synthRes.ok, true);
+    assert.equal(synthRes.voiceSlot, "male");
+    assert.equal(synthRes.languageCode, "te");
+
+    // 4. Authenticated voice connection test verifies both Male & Female slots across te/hi/en with zero secret leakage
+    for (const [slot, lang] of [["female", "te"], ["male", "hi"], ["female", "en"]]) {
+      const testRes = await mockVoiceService.testVoiceConnection({
+        voiceSlot: slot,
+        languageCode: lang,
+        synthesizeSample: true,
+      });
+      const testText = JSON.stringify(testRes);
+      assert.equal(testRes.ok, true);
+      assert.equal(testRes.authenticated, true);
+      assert.equal(testRes.voiceSlot, slot);
+      assert.equal(testRes.languageCode, lang);
+      assert.ok(testRes.audioBytes > 0);
+      assert.deepEqual(testRes.voicesVerified, { female: true, male: true });
+      assert.ok(!testText.includes(secretApiKey));
+      assert.ok(!testText.includes(secretFemaleId));
+      assert.ok(!testText.includes(secretMaleId));
+    }
+
+    // 5. If express is installed, also verify live Express HTTP endpoints & headers end-to-end
+    let expressAvailable = false;
+    try {
+      require.resolve("express");
+      expressAvailable = true;
+    } catch {}
+
+    if (expressAvailable) {
+      const { createApp } = require("./server");
+      const { createGeminiService } = require("./geminiService");
+      const mockGeminiService = createGeminiService({ env: { GEMINI_API_KEY: "test_gemini_secret" } });
+      const testApp = createApp({ voiceService: mockVoiceService, geminiService: mockGeminiService });
+      const server = await new Promise((resolve) => {
+        const s = testApp.listen(0, "127.0.0.1", () => resolve(s));
+      });
+      const base = `http://127.0.0.1:${server.address().port}`;
+      try {
+        const healthText = await (await fetch(`${base}/health?refresh=true`)).text();
+        assert.ok(!healthText.includes(secretApiKey) && !healthText.includes(secretFemaleId) && !healthText.includes(secretMaleId));
+        const voicesText = await (await fetch(`${base}/v1/voices`)).text();
+        assert.ok(!voicesText.includes(secretFemaleId) && !voicesText.includes(secretMaleId));
+        const ttsHttp = await fetch(`${base}/v1/tts/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "Ela unnav ra?", voiceSlot: "male", languageCode: "te" }),
+        });
+        assert.equal(ttsHttp.status, 200);
+        assert.equal(ttsHttp.headers.get("x-saathi-voice-slot"), "male");
+        assert.equal(ttsHttp.headers.get("x-saathi-voice-id"), null);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
+  } finally {
+    if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+  }
+});
+
+test("health check and voice connection test honestly report failure when ElevenLabs API key is rejected (HTTP 401)", async () => {
+  const cfgPath = makeTempConfigPath();
+  const badService = createVoiceService({
+    env: {
+      ELEVENLABS_API_KEY: "invalid_key_123456",
+      ELEVENLABS_FEMALE_VOICE_ID: "female_id_123456",
+      ELEVENLABS_MALE_VOICE_ID: "male_id_123456",
+    },
+    configPath: cfgPath,
+    fetchImpl: async () => new Response(JSON.stringify({ detail: { message: "Invalid API key" } }), { status: 401 }),
+  });
+
+  const auth = await badService.checkElevenLabsAuth({ forceRefresh: true });
+  assert.equal(auth.configured, true);
+  assert.equal(auth.authenticated, false);
+  assert.equal(auth.status, 401);
+
+  const connTest = await badService.testVoiceConnection({ voiceSlot: "female", languageCode: "te" });
+  assert.equal(connTest.ok, false);
+  assert.equal(connTest.authenticated, false);
+  assert.equal(connTest.status, 401);
+  assert.ok(!JSON.stringify(connTest).includes("invalid_key_123456"));
+  assert.ok(!JSON.stringify(connTest).includes("female_id_123456"));
+
+  if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+});
+
 if (process.env.ELEVENLABS_API_KEY) {
   test("LIVE ELEVENLABS INTEGRATION: tests BOTH configured Male and Female Voice IDs across Telugu, Hindi, and English", async () => {
     const cfgPath = makeTempConfigPath();
@@ -554,7 +702,7 @@ if (process.env.ELEVENLABS_API_KEY) {
           voiceId: voice.voiceId,
           languageCode: lang,
         });
-        assert.equal(res.ok, true, `Failed live synthesis for ${voice.slot} (${voice.voiceId}) in ${lang}: ${res.error}`);
+        assert.equal(res.ok, true, `Failed live synthesis for ${voice.slot} in ${lang}: ${res.error}`);
         const bytes = new Uint8Array(await new Response(res.body).arrayBuffer());
         assert.ok(bytes.length > 500, `Expected non-empty MPEG audio for ${voice.slot}/${lang}, got ${bytes.length} bytes`);
       }

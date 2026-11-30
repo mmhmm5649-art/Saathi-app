@@ -35,47 +35,91 @@ function loadBackendEnvFile() {
 
 loadBackendEnvFile();
 
-const app = express();
-app.set("trust proxy", 1);
-app.disable("x-powered-by");
+function createApp({
+  geminiService = createGeminiService(),
+  voiceService = createVoiceService(),
+  verifyRequestSecurity = createSecurityMiddleware(),
+  chatRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 45 }),
+  voiceRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 60 }),
+  configRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 30 }),
+} = {}) {
+  const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
-});
-
-app.use(express.json({ limit: "256kb" }));
-
-const geminiService = createGeminiService();
-const voiceService = createVoiceService();
-const PORT = process.env.PORT || 8080;
-
-const verifyRequestSecurity = createSecurityMiddleware();
-const chatRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 45 });
-const voiceRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
-const configRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
-
-app.get("/health", async (_req, res) => {
-  const [config, models] = await Promise.all([
-    voiceService.getConfiguredVoices(),
-    voiceService.fetchAvailableModels(),
-  ]);
-  const femaleConfigured = Boolean(config.voices.find((v) => v.slot === "female")?.voiceId);
-  const maleConfigured = Boolean(config.voices.find((v) => v.slot === "male")?.voiceId);
-  res.json({
-    ok: true,
-    service: "saathi-companion-backend",
-    geminiConfigured: Boolean(geminiService.getApiKey()),
-    geminiPrimaryModel: geminiService.getPrimaryModel(),
-    geminiFallbackModel: geminiService.getFallbackModel(),
-    elevenLabsConfigured: Boolean(voiceService.getApiKey()),
-    ttsModel: config.ttsModel,
-    sttModel: config.sttModel,
-    elevenV4TurboAvailable: models.includes("eleven_v4_turbo") || models.length === 0,
-    voicesReady: { female: femaleConfigured, male: maleConfigured },
-    supportedLanguages: config.supportedLanguages,
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024 },
   });
-});
+
+  app.use(express.json({ limit: "256kb" }));
+
+  app.get("/health", async (req, res) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    const forceRefresh = String(req.query.refresh || "").toLowerCase() === "true";
+    const [config, elevenAuth] = await Promise.all([
+      voiceService.getConfiguredVoices(),
+      voiceService.checkElevenLabsAuth({ forceRefresh }),
+    ]);
+    const femaleConfigured = Boolean(config.voices.find((v) => v.slot === "female")?.voiceId);
+    const maleConfigured = Boolean(config.voices.find((v) => v.slot === "male")?.voiceId);
+    res.json({
+      ok: true,
+      service: "saathi-companion-backend",
+      geminiConfigured: Boolean(geminiService.getApiKey()),
+      geminiPrimaryModel: geminiService.getPrimaryModel(),
+      geminiFallbackModel: geminiService.getFallbackModel(),
+      elevenLabsConfigured: elevenAuth.configured,
+      elevenLabsAuthenticated: elevenAuth.authenticated,
+      elevenLabsStatusMessage: elevenAuth.authenticated
+        ? "ElevenLabs API authenticated"
+        : (elevenAuth.error || "ElevenLabs API not verified"),
+      ttsModel: config.ttsModel,
+      sttModel: config.sttModel,
+      elevenV4TurboAvailable: elevenAuth.authenticated && elevenAuth.models.includes("eleven_v4_turbo"),
+      voicesReady: { female: femaleConfigured, male: maleConfigured },
+      supportedLanguages: config.supportedLanguages,
+    });
+  });
+
+  // Authenticated live ElevenLabs voice connection test (verifies API key, Male/Female Voice IDs & real TTS audio)
+  async function handleVoiceConnectionTest(req, res) {
+    const abortController = new AbortController();
+    const onClose = () => abortController.abort();
+    req.on("close", onClose);
+    try {
+      const source = req.method === "GET" ? (req.query || {}) : (req.body || {});
+      const voiceSlot = String(source.voiceSlot || "female").toLowerCase() === "male" ? "male" : "female";
+      const languageCode = String(source.languageCode || "en").trim().toLowerCase();
+      const synthesizeSample = source.synthesizeSample !== false && source.synthesizeSample !== "false";
+
+      const result = await voiceService.testVoiceConnection({
+        voiceSlot,
+        languageCode,
+        synthesizeSample,
+        signal: abortController.signal,
+      });
+
+      if (abortController.signal.aborted || res.writableEnded) return;
+      if (!result.ok) {
+        return res.status(result.status || 502).json(result);
+      }
+      return res.json(result);
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        console.error("Voice connection test error:", err.message || "unknown error");
+      }
+      if (!res.headersSent) {
+        return res.status(500).json({ ok: false, authenticated: false, error: "Voice connection test failed." });
+      }
+    } finally {
+      req.off("close", onClose);
+    }
+  }
+
+  app.get("/v1/health/voice", verifyRequestSecurity, configRateLimit, handleVoiceConnectionTest);
+  app.post("/v1/voice/test", verifyRequestSecurity, configRateLimit, handleVoiceConnectionTest);
 
 // Stream human-to-human Gemini companion replies via Server-Sent Events (SSE)
 app.post("/v1/chat/stream", verifyRequestSecurity, chatRateLimit, async (req, res) => {
@@ -185,9 +229,9 @@ app.post("/v1/memory/extract", verifyRequestSecurity, chatRateLimit, async (req,
   }
 });
 
-// Return backend-configured Male & Female Indian voice slots (no hardcoded unavailable IDs)
+// Return sanitized backend-configured Male & Female Indian voice slots (never expose raw Voice IDs)
 app.get("/v1/voices", verifyRequestSecurity, configRateLimit, async (_req, res) => {
-  const config = await voiceService.getConfiguredVoices();
+  const config = await voiceService.getPublicConfiguredVoices();
   res.json(config);
 });
 
@@ -202,10 +246,10 @@ app.get("/v1/voices/library", verifyRequestSecurity, configRateLimit, async (req
   res.json(result);
 });
 
-// Update backend runtime configuration for Male/Female Voice IDs or TTS/STT models
+// Update backend runtime configuration for Male/Female Voice IDs or TTS/STT models (returns sanitized config)
 app.post("/v1/voices/config", verifyRequestSecurity, configRateLimit, async (req, res) => {
   const updated = await voiceService.updateVoiceConfig(req.body || {});
-  res.json(updated);
+  res.json(voiceService.toPublicVoiceConfig(updated));
 });
 
 async function handleTtsStream(req, res, isPreview = false) {
@@ -248,7 +292,7 @@ async function handleTtsStream(req, res, isPreview = false) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Transfer-Encoding", "chunked");
     res.setHeader("X-Saathi-Model-Used", result.modelUsed);
-    res.setHeader("X-Saathi-Voice-Id", result.voiceId);
+    res.setHeader("X-Saathi-Voice-Slot", result.voiceSlot || (String(voiceSlot).toLowerCase() === "male" ? "male" : "female"));
     res.setHeader("X-Saathi-Language", result.languageCode);
 
     const reader = result.body.getReader();
@@ -325,9 +369,25 @@ app.post("/v1/stt", verifyRequestSecurity, voiceRateLimit, upload.single("audio"
   }
 });
 
+  return app;
+}
+
+const PORT = process.env.PORT || 8080;
+const defaultGeminiService = createGeminiService();
+const defaultVoiceService = createVoiceService();
+const app = createApp({
+  geminiService: defaultGeminiService,
+  voiceService: defaultVoiceService,
+});
+app.createApp = createApp;
+
 if (require.main === module) {
   app.listen(PORT, () => {
-    console.log(`SAATHI Companion Backend (Gemini + ElevenLabs) listening on port ${PORT}`);
+    const geminiSet = Boolean(defaultGeminiService.getApiKey());
+    const elevenSet = Boolean(defaultVoiceService.getApiKey());
+    console.log(
+      `SAATHI Companion Backend listening on port ${PORT} (geminiConfigured=${geminiSet}, elevenLabsConfigured=${elevenSet})`
+    );
   });
 }
 

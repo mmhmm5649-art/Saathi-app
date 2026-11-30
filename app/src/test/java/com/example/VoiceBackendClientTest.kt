@@ -58,11 +58,32 @@ class VoiceBackendClientTest {
                 put("ok", true)
                 put("geminiConfigured", true)
                 put("elevenLabsConfigured", true)
+                put("elevenLabsAuthenticated", true)
+                put("voicesReady", JSONObject().put("female", true).put("male", true))
                 put("ttsModel", "eleven_v4_turbo")
                 put("sttModel", "scribe_v3_live")
             }.toString().toByteArray()
             exchange.sendResponseHeaders(200, json.size.toLong())
             exchange.responseBody.use { it.write(json) }
+        }
+
+        server.createContext("/v1/voice/test") { exchange ->
+            exchange.requestHeaders.getFirst("X-Saathi-Client")?.let { capturedClientHeaders.add(it) }
+            exchange.requestHeaders.getFirst("X-Saathi-Client-Token")?.let { capturedClientTokens.add(it) }
+            val reqBody = JSONObject(exchange.requestBody.bufferedReader().readText())
+            val slot = reqBody.optString("voiceSlot", "female")
+            val lang = reqBody.optString("languageCode", "en")
+            val payload = JSONObject().apply {
+                put("ok", true)
+                put("authenticated", true)
+                put("voiceSlot", slot)
+                put("languageCode", lang)
+                put("modelUsed", "eleven_v4_turbo")
+                put("audioBytes", 2048)
+                put("voicesVerified", JSONObject().put("female", true).put("male", true))
+            }.toString().toByteArray()
+            exchange.sendResponseHeaders(200, payload.size.toLong())
+            exchange.responseBody.use { it.write(payload) }
         }
 
         server.createContext("/v1/voices") { exchange ->
@@ -469,5 +490,53 @@ class VoiceBackendClientTest {
         val cleartextCheck = client.checkHealth("http://insecure-remote.example.com")
         assertTrue(cleartextCheck is VoiceBackendResult.Error)
         assertTrue((cleartextCheck as VoiceBackendResult.Error).message.contains("HTTPS", ignoreCase = true))
+
+        val cleartextVoiceTest = client.testVoiceConnection(
+            baseUrl = "http://insecure-remote.example.com",
+            voiceGender = VoiceGender.FEMALE,
+            language = SaathiLanguage.TELUGU
+        )
+        assertTrue(cleartextVoiceTest is VoiceBackendResult.Error)
+        assertTrue((cleartextVoiceTest as VoiceBackendResult.Error).message.contains("HTTPS", ignoreCase = true))
+    }
+
+    @Test
+    fun `testVoiceConnection verifies Male and Female voices across Telugu Hindi English and reports unauthenticated health honestly`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val client = VoiceBackendClient(context = context, clientTokenProvider = { "test_token" })
+
+        for (gender in listOf(VoiceGender.FEMALE, VoiceGender.MALE)) {
+            for (lang in listOf(SaathiLanguage.TELUGU, SaathiLanguage.HINDI, SaathiLanguage.ENGLISH)) {
+                val res = client.testVoiceConnection(baseUrl, gender, lang)
+                assertTrue(res is VoiceBackendResult.Success)
+                val msg = (res as VoiceBackendResult.Success).data
+                assertTrue(msg.contains(gender.displayName))
+                assertTrue(msg.contains(lang.displayName))
+                assertTrue(msg.contains("eleven_v4_turbo"))
+            }
+        }
+
+        // Verify checkHealth does NOT claim connected when elevenLabsAuthenticated is false
+        val unauthServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        unauthServer.createContext("/health") { exchange ->
+            val json = JSONObject().apply {
+                put("ok", true)
+                put("geminiConfigured", true)
+                put("elevenLabsConfigured", true)
+                put("elevenLabsAuthenticated", false)
+                put("elevenLabsStatusMessage", "ElevenLabs API key authentication failed on the backend server.")
+            }.toString().toByteArray()
+            exchange.sendResponseHeaders(200, json.size.toLong())
+            exchange.responseBody.use { it.write(json) }
+        }
+        unauthServer.start()
+        try {
+            val unauthUrl = "http://127.0.0.1:${unauthServer.address.port}"
+            val health = client.checkHealth(unauthUrl)
+            assertTrue(health is VoiceBackendResult.Error)
+            assertTrue((health as VoiceBackendResult.Error).message.contains("authentication failed", ignoreCase = true))
+        } finally {
+            unauthServer.stop(0)
+        }
     }
 }

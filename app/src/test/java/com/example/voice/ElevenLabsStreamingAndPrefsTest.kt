@@ -250,10 +250,15 @@ class ElevenLabsStreamingAndPrefsTest {
             multilingualNote = "te, hi, en"
         )
 
+        val voiceTestCalls = mutableListOf<String>()
+
         composeRule.setContent {
             SaathiTheme {
                 VoiceSelectionScreen(
-                    preferences = UserPreferencesState(selectedVoiceGender = VoiceGender.FEMALE),
+                    preferences = UserPreferencesState(
+                        selectedVoiceGender = VoiceGender.FEMALE,
+                        voiceBackendUrl = "https://saathi-backend.example.com"
+                    ),
                     uiState = CompanionUiState(availableVoices = listOf(femaleOpt, maleOpt)),
                     onBack = {},
                     onSelectVoice = { id, gender -> selectedCalls.add(id to gender) },
@@ -264,6 +269,7 @@ class ElevenLabsStreamingAndPrefsTest {
                     onAutoTurnTakingChange = {},
                     onSttProviderChange = {},
                     onTestBackend = {},
+                    onTestVoiceConnection = { url -> voiceTestCalls.add(url) },
                     onSearchLibrary = { _, _ -> },
                     onConfigureBackendVoice = { _, _, _ -> }
                 )
@@ -275,12 +281,18 @@ class ElevenLabsStreamingAndPrefsTest {
         composeRule.onNodeWithTag("voice_card_female").performScrollTo().assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("preview_voice_male").performScrollTo().performClick()
         composeRule.onNodeWithTag("preview_voice_female").performScrollTo().performClick()
+        composeRule.onNodeWithTag("test_voice_connection_button").performScrollTo().assertIsDisplayed().performClick()
+
+        // Ensure raw ElevenLabs Voice IDs are never rendered in the UI
+        assertEquals(0, composeRule.onAllNodes(androidx.compose.ui.test.hasText("VoiceFemaleTest99", substring = true)).fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodes(androidx.compose.ui.test.hasText("VoiceMaleTest88", substring = true)).fetchSemanticsNodes().size)
 
         assertEquals(
             listOf("VoiceMaleTest88" to VoiceGender.MALE, "VoiceFemaleTest99" to VoiceGender.FEMALE),
             selectedCalls
         )
         assertEquals(listOf("male", "female"), previewCalls)
+        assertEquals(listOf("https://saathi-backend.example.com"), voiceTestCalls)
     }
 
     @Test

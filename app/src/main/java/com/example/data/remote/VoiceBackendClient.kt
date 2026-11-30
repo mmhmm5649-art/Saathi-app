@@ -137,7 +137,7 @@ class VoiceBackendClient(
             ?: return@withContext VoiceBackendResult.Error(HTTPS_REQUIRED_MESSAGE)
         try {
             val request = Request.Builder()
-                .url("$cleanUrl/health")
+                .url("$cleanUrl/health?refresh=true")
                 .withStandaloneClientHeaders()
                 .get()
                 .build()
@@ -147,18 +147,45 @@ class VoiceBackendClient(
                     val json = runCatching { JSONObject(body) }.getOrNull()
                     val geminiConfigured = json?.optBoolean("geminiConfigured", true) ?: true
                     val elevenConfigured = json?.optBoolean("elevenLabsConfigured", false) ?: false
+                    val elevenAuthenticated = if (json != null && json.has("elevenLabsAuthenticated")) {
+                        json.optBoolean("elevenLabsAuthenticated", false)
+                    } else {
+                        elevenConfigured
+                    }
+                    val elevenStatusMsg = json?.optString("elevenLabsStatusMessage", "").orEmpty()
+                    val voicesReady = json?.optJSONObject("voicesReady")
+                    val femaleReady = voicesReady?.optBoolean("female", true) ?: true
+                    val maleReady = voicesReady?.optBoolean("male", true) ?: true
                     val ttsModel = json?.optString("ttsModel", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
                         ?: SaathiVoiceCatalog.DEFAULT_TTS_MODEL
                     val sttModel = json?.optString("sttModel", "scribe_v3_live") ?: "scribe_v3_live"
                     when {
-                        geminiConfigured && elevenConfigured ->
-                            VoiceBackendResult.Success("Connected • Gemini + ElevenLabs ($ttsModel • $sttModel)")
                         !geminiConfigured && !elevenConfigured ->
                             VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY and ELEVENLABS_API_KEY are missing on the server.")
                         !geminiConfigured ->
                             VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY is missing on the server.")
-                        else ->
+                        !elevenConfigured ->
                             VoiceBackendResult.Error("Backend reachable, but ELEVENLABS_API_KEY is missing on the server.")
+                        !elevenAuthenticated ->
+                            VoiceBackendResult.Error(
+                                elevenStatusMsg.ifBlank {
+                                    "Backend reachable, but ElevenLabs API authentication failed. Verify ELEVENLABS_API_KEY on the backend."
+                                }
+                            )
+                        !femaleReady && !maleReady ->
+                            VoiceBackendResult.Error(
+                                "Backend authenticated, but ELEVENLABS_FEMALE_VOICE_ID and ELEVENLABS_MALE_VOICE_ID are not configured."
+                            )
+                        else -> {
+                            val voiceSlotSummary = when {
+                                femaleReady && maleReady -> "Male & Female voices ready"
+                                femaleReady -> "Female voice ready (Male unconfigured)"
+                                else -> "Male voice ready (Female unconfigured)"
+                            }
+                            VoiceBackendResult.Success(
+                                "Connected • Gemini + ElevenLabs ($ttsModel • $sttModel • $voiceSlotSummary)"
+                            )
+                        }
                     }
                 } else {
                     VoiceBackendResult.Error("Backend returned HTTP ${response.code}.")
@@ -169,6 +196,72 @@ class VoiceBackendClient(
         } catch (e: Exception) {
             Log.e(TAG, "Health check failed", e)
             VoiceBackendResult.Error(e.localizedMessage ?: "Could not reach backend URL.")
+        }
+    }
+
+    suspend fun testVoiceConnection(
+        baseUrl: String,
+        voiceGender: VoiceGender,
+        language: SaathiLanguage
+    ): VoiceBackendResult<String> = withContext(Dispatchers.IO) {
+        val trimmed = baseUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
+            return@withContext VoiceBackendResult.NotConfigured(
+                "Enter your deployed SAATHI Backend HTTPS URL before testing voice connection."
+            )
+        }
+        val cleanUrl = validateBackendUrl(trimmed)
+            ?: return@withContext VoiceBackendResult.Error(HTTPS_REQUIRED_MESSAGE)
+
+        val payload = JSONObject().apply {
+            put("voiceSlot", voiceGender.slotKey)
+            put("languageCode", language.isoCode)
+            put("synthesizeSample", true)
+        }.toString()
+
+        val request = Request.Builder()
+            .url("$cleanUrl/v1/voice/test")
+            .withStandaloneClientHeaders()
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        try {
+            client.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (response.isSuccessful && json != null &&
+                    json.optBoolean("ok", false) &&
+                    json.optBoolean("authenticated", false)
+                ) {
+                    val modelUsed = json.optString("modelUsed", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
+                    val audioBytes = json.optInt("audioBytes", 0)
+                    val voicesVerified = json.optJSONObject("voicesVerified")
+                    val femaleOk = voicesVerified?.optBoolean("female", false) ?: false
+                    val maleOk = voicesVerified?.optBoolean("male", false) ?: false
+                    val voiceSummary = when {
+                        femaleOk && maleOk -> "Male & Female verified"
+                        femaleOk -> "Female verified"
+                        maleOk -> "Male verified"
+                        else -> "${voiceGender.displayName} verified"
+                    }
+                    val detail = if (audioBytes > 0) {
+                        "Voice test passed • ${voiceGender.displayName} (${language.displayName}) • $modelUsed • $voiceSummary ($audioBytes B audio)"
+                    } else {
+                        "Voice test passed • ${voiceGender.displayName} (${language.displayName}) • $modelUsed • $voiceSummary"
+                    }
+                    VoiceBackendResult.Success(detail)
+                } else {
+                    val serverErr = json?.optString("error", "").orEmpty()
+                    VoiceBackendResult.Error(
+                        serverErr.ifBlank { friendlyHttpErrorMessage(response.code, raw) }
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Voice connection test failed", e)
+            VoiceBackendResult.Error(friendlyNetworkErrorMessage(e))
         }
     }
 

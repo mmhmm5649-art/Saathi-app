@@ -69,11 +69,12 @@ android {
   }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
+// Configure the Secrets Gradle Plugin while strictly blocking ALL keys and Voice IDs
+// from being compiled into BuildConfig, manifest placeholders, or the Android APK.
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
+  ignoreList.add(".*")
 }
 
 // Some unused dependencies are commented out below instead of being removed.

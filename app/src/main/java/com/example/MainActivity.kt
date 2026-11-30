@@ -246,6 +246,7 @@ private fun SaathiAppContent(
                 onAutoStartConversationChange = viewModel::setAutoStartConversation,
                 onSttProviderChange = viewModel::setSttProvider,
                 onTestBackend = viewModel::testVoiceBackendHealth,
+                onTestVoiceConnection = viewModel::testVoiceConnection,
                 onSearchLibrary = viewModel::searchIndianLibraryVoices,
                 onConfigureBackendVoice = viewModel::configureBackendVoice,
                 onRefreshVoices = { viewModel.refreshBackendVoices() }

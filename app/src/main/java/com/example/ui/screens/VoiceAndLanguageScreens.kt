@@ -95,6 +95,7 @@ fun VoiceSelectionScreen(
     onAutoStartConversationChange: (Boolean) -> Unit = {},
     onSttProviderChange: (SttProvider) -> Unit,
     onTestBackend: (String) -> Unit,
+    onTestVoiceConnection: (String) -> Unit = {},
     onSearchLibrary: (VoiceGender, String) -> Unit,
     onConfigureBackendVoice: (VoiceGender, String, String) -> Unit,
     onRefreshVoices: () -> Unit = {}
@@ -377,7 +378,7 @@ fun VoiceSelectionScreen(
 
                                 TextButton(
                                     onClick = {
-                                        customVoiceIdDraft = voice.configuredVoiceId
+                                        customVoiceIdDraft = ""
                                         customVoiceNameDraft = voice.name
                                         configuringGender = voice.gender
                                         if (preferences.voiceBackendUrl.isNotBlank()) {
@@ -389,18 +390,26 @@ fun VoiceSelectionScreen(
                                     Icon(Icons.Default.Tune, contentDescription = null, tint = SoftBlue, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = if (voice.configured) "Change ID" else "Set Voice ID",
+                                        text = if (voice.configured) "Change Voice" else "Set Voice",
                                         color = SoftBlue
                                     )
                                 }
                             }
 
+                            val statusText = when {
+                                voice.configured && voice.source == "env" ->
+                                    "Configured securely on backend (environment variable)"
+                                voice.configured && voice.source == "backend_settings" ->
+                                    "Configured securely on backend settings"
+                                voice.configured && voice.source == "voice_library" ->
+                                    "Ready via ElevenLabs Indian Voice Library"
+                                voice.configured ->
+                                    "Configured securely on backend"
+                                else ->
+                                    "Resolved securely by backend once HTTPS URL is connected"
+                            }
                             Text(
-                                text = if (voice.configured && voice.configuredVoiceId.isNotBlank()) {
-                                    "Backend Voice ID: ${voice.configuredVoiceId} (${voice.source})"
-                                } else {
-                                    "Voice ID resolved dynamically by backend settings or Indian Voice Library"
-                                },
+                                text = statusText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (voice.configured) OnlineGreen else WarmAmber
                             )
@@ -589,6 +598,39 @@ fun VoiceSelectionScreen(
                     when (val health = uiState.healthState) {
                         is BackendHealthState.Ready -> Text(health.message, style = MaterialTheme.typography.bodyMedium, color = OnlineGreen)
                         is BackendHealthState.Failed -> Text(health.message, style = MaterialTheme.typography.bodyMedium, color = CrimsonRose)
+                        else -> {}
+                    }
+
+                    OutlinedButton(
+                        onClick = { onTestVoiceConnection(backendUrlDraft) },
+                        enabled = uiState.voiceTestState !is BackendHealthState.Checking,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("test_voice_connection_button")
+                    ) {
+                        if (uiState.voiceTestState is BackendHealthState.Checking) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = SoftBlue, strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Testing ElevenLabs Voice...", color = SoftBlue)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = SoftBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Test Voice Connection (${preferences.selectedVoiceGender.displayName} • ${preferences.preferredLanguage.isoCode.uppercase()})",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    when (val voiceTest = uiState.voiceTestState) {
+                        is BackendHealthState.Ready -> Text(voiceTest.message, style = MaterialTheme.typography.bodyMedium, color = OnlineGreen)
+                        is BackendHealthState.Failed -> Text(voiceTest.message, style = MaterialTheme.typography.bodyMedium, color = CrimsonRose)
                         else -> {}
                     }
                 }

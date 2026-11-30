@@ -599,6 +599,19 @@ function createVoiceService({
     };
   }
 
+  function sanitizePublicVoice(voice) {
+    if (!voice) return voice;
+    const { voiceId: _omitVoiceId, ...safe } = voice;
+    return safe;
+  }
+
+  function toPublicVoiceConfig(config) {
+    return {
+      ...config,
+      voices: Array.isArray(config.voices) ? config.voices.map(sanitizePublicVoice) : [],
+    };
+  }
+
   async function getConfiguredVoices() {
     const [female, male] = await Promise.all([
       resolveSlotVoice("female"),
@@ -612,6 +625,11 @@ function createVoiceService({
       supportedLanguages: ["te", "hi", "en"],
       voices: [female, male],
     };
+  }
+
+  async function getPublicConfiguredVoices() {
+    const config = await getConfiguredVoices();
+    return toPublicVoiceConfig(config);
   }
 
   function updateVoiceConfig({
@@ -645,11 +663,40 @@ function createVoiceService({
     return getConfiguredVoices();
   }
 
-  async function fetchAvailableModels() {
+  function redactSecrets(message) {
+    let text = String(message || "");
+    const secrets = [
+      getApiKey(),
+      getEnvVoiceId(false),
+      getEnvVoiceId(true),
+      extractElevenLabsVoiceId(runtimeConfig.femaleVoiceId),
+      extractElevenLabsVoiceId(runtimeConfig.maleVoiceId),
+    ].filter((s) => s && s.length >= 6);
+    for (const secret of secrets) {
+      text = text.split(secret).join("[REDACTED]");
+    }
+    return text;
+  }
+
+  async function checkElevenLabsAuth({ forceRefresh = false, signal } = {}) {
     const apiKey = getApiKey();
-    if (!apiKey) return [];
-    if (cachedModels && Date.now() - cachedModels.fetchedAt < 5 * 60 * 1000) {
-      return cachedModels.ids;
+    if (!apiKey) {
+      return {
+        configured: false,
+        authenticated: false,
+        status: 503,
+        models: [],
+        error: "ELEVENLABS_API_KEY is not configured on the backend server.",
+      };
+    }
+    if (!forceRefresh && cachedModels && Date.now() - cachedModels.fetchedAt < 2 * 60 * 1000) {
+      return {
+        configured: true,
+        authenticated: cachedModels.authenticated,
+        status: cachedModels.status,
+        models: cachedModels.ids,
+        error: cachedModels.error || "",
+      };
     }
     try {
       const res = await fetchWithTimeoutAndRetry(
@@ -658,15 +705,243 @@ function createVoiceService({
           method: "GET",
           headers: { "xi-api-key": apiKey },
         },
-        { timeoutMs: metadataTimeoutMs, maxRetries: 1 }
+        { timeoutMs: metadataTimeoutMs, signal, maxRetries: 1 }
       );
-      if (!res.ok) return [];
-      const data = await res.json();
+      if (!res.ok) {
+        const status = res.status || 502;
+        const error =
+          status === 401 || status === 403
+            ? "ElevenLabs API key authentication failed on the backend server."
+            : `ElevenLabs API returned HTTP ${status}.`;
+        cachedModels = { fetchedAt: Date.now(), ids: [], authenticated: false, status, error };
+        return { configured: true, authenticated: false, status, models: [], error };
+      }
+      const data = await res.json().catch(() => null);
       const ids = Array.isArray(data) ? data.map((m) => m.model_id).filter(Boolean) : [];
-      cachedModels = { fetchedAt: Date.now(), ids };
-      return ids;
+      cachedModels = { fetchedAt: Date.now(), ids, authenticated: true, status: 200, error: "" };
+      return { configured: true, authenticated: true, status: 200, models: ids, error: "" };
+    } catch (err) {
+      if (err.name === "AbortError" || signal?.aborted) {
+        return { configured: true, authenticated: false, status: 499, models: [], error: "Verification cancelled." };
+      }
+      const error = "Could not reach ElevenLabs API from the backend server.";
+      return { configured: true, authenticated: false, status: 502, models: [], error };
+    }
+  }
+
+  async function fetchAvailableModels() {
+    const auth = await checkElevenLabsAuth();
+    return auth.authenticated ? auth.models : [];
+  }
+
+  async function verifyVoiceSlotAccessible(slot, { signal } = {}) {
+    const apiKey = getApiKey();
+    const resolved = await resolveSlotVoice(slot);
+    if (!resolved.voiceId) {
+      return {
+        slot: resolved.slot,
+        configured: false,
+        verified: false,
+        source: resolved.source,
+        error: `No ElevenLabs Voice ID configured for '${resolved.slot}'.`,
+      };
+    }
+    if (!apiKey) {
+      return {
+        slot: resolved.slot,
+        configured: true,
+        verified: false,
+        source: resolved.source,
+        error: "ELEVENLABS_API_KEY is not configured on the backend server.",
+      };
+    }
+    try {
+      const res = await fetchWithTimeoutAndRetry(
+        `https://api.elevenlabs.io/v1/voices/${encodeURIComponent(resolved.voiceId)}`,
+        {
+          method: "GET",
+          headers: { "xi-api-key": apiKey },
+        },
+        { timeoutMs: metadataTimeoutMs, signal, maxRetries: 1 }
+      );
+      if (res.ok) {
+        return {
+          slot: resolved.slot,
+          configured: true,
+          verified: true,
+          source: resolved.source,
+          error: "",
+        };
+      }
+      const status = res.status || 502;
+      const error =
+        status === 401 || status === 403
+          ? "ElevenLabs API key rejected while verifying voice."
+          : status === 404
+            ? `Configured ${resolved.slot} voice was not found in your ElevenLabs account.`
+            : `ElevenLabs voice check returned HTTP ${status}.`;
+      return {
+        slot: resolved.slot,
+        configured: true,
+        verified: false,
+        source: resolved.source,
+        error,
+      };
+    } catch (err) {
+      if (err.name === "AbortError" || signal?.aborted) {
+        return { slot: resolved.slot, configured: true, verified: false, source: resolved.source, error: "Cancelled." };
+      }
+      return {
+        slot: resolved.slot,
+        configured: true,
+        verified: false,
+        source: resolved.source,
+        error: "Network error verifying voice with ElevenLabs.",
+      };
+    }
+  }
+
+  const CONNECTION_TEST_SAMPLES = {
+    te: "Hey! Nenu SAATHI, voice connection ready.",
+    hi: "नमस्ते! मैं साथी हूँ, आवाज़ कनेक्शन तैयार है।",
+    en: "Hey! I am SAATHI, your voice connection is ready.",
+  };
+
+  async function testVoiceConnection({
+    voiceSlot = "female",
+    languageCode = "en",
+    synthesizeSample = true,
+    signal,
+  } = {}) {
+    const normalizedSlot = String(voiceSlot || "female").toLowerCase() === "male" ? "male" : "female";
+    const lang = normalizeLanguageCode(languageCode);
+
+    const auth = await checkElevenLabsAuth({ forceRefresh: true, signal });
+    if (!auth.configured || !auth.authenticated) {
+      return {
+        ok: false,
+        status: auth.status || 503,
+        configured: auth.configured,
+        authenticated: false,
+        voiceSlot: normalizedSlot,
+        languageCode: lang,
+        voicesReady: { female: Boolean(getEnvVoiceId(false) || runtimeConfig.femaleVoiceId), male: Boolean(getEnvVoiceId(true) || runtimeConfig.maleVoiceId) },
+        voicesVerified: { female: false, male: false },
+        audioBytes: 0,
+        modelUsed: "",
+        error: auth.error || "ElevenLabs authentication failed.",
+      };
+    }
+
+    const [femaleCheck, maleCheck] = await Promise.all([
+      verifyVoiceSlotAccessible("female", { signal }),
+      verifyVoiceSlotAccessible("male", { signal }),
+    ]);
+
+    const activeCheck = normalizedSlot === "male" ? maleCheck : femaleCheck;
+    if (!activeCheck.verified) {
+      return {
+        ok: false,
+        status: activeCheck.configured ? 422 : 503,
+        configured: true,
+        authenticated: true,
+        voiceSlot: normalizedSlot,
+        languageCode: lang,
+        voicesReady: { female: femaleCheck.configured, male: maleCheck.configured },
+        voicesVerified: { female: femaleCheck.verified, male: maleCheck.verified },
+        audioBytes: 0,
+        modelUsed: "",
+        error: activeCheck.error || `Configured ${normalizedSlot} voice could not be verified.`,
+      };
+    }
+
+    if (!synthesizeSample) {
+      return {
+        ok: true,
+        status: 200,
+        configured: true,
+        authenticated: true,
+        voiceSlot: normalizedSlot,
+        languageCode: lang,
+        voicesReady: { female: femaleCheck.configured, male: maleCheck.configured },
+        voicesVerified: { female: femaleCheck.verified, male: maleCheck.verified },
+        audioBytes: 0,
+        modelUsed: getPreferredTtsModel()[0],
+        message: `ElevenLabs authenticated • ${normalizedSlot} voice verified`,
+      };
+    }
+
+    const sampleText = CONNECTION_TEST_SAMPLES[lang] || CONNECTION_TEST_SAMPLES.en;
+    const synth = await synthesizeSpeech({
+      text: sampleText,
+      voiceSlot: normalizedSlot,
+      languageCode: lang,
+      speed: 1.0,
+      expressive: true,
+      isPreview: true,
+      signal,
+    });
+
+    if (!synth.ok || !synth.body) {
+      return {
+        ok: false,
+        status: synth.status || 502,
+        configured: true,
+        authenticated: true,
+        voiceSlot: normalizedSlot,
+        languageCode: lang,
+        voicesReady: { female: femaleCheck.configured, male: maleCheck.configured },
+        voicesVerified: { female: femaleCheck.verified, male: maleCheck.verified },
+        audioBytes: 0,
+        modelUsed: "",
+        error: redactSecrets(synth.error || "ElevenLabs TTS test failed."),
+      };
+    }
+
+    try {
+      const audioBytes = new Uint8Array(await new Response(synth.body).arrayBuffer()).length;
+      if (audioBytes <= 0) {
+        return {
+          ok: false,
+          status: 502,
+          configured: true,
+          authenticated: true,
+          voiceSlot: normalizedSlot,
+          languageCode: lang,
+          voicesReady: { female: femaleCheck.configured, male: maleCheck.configured },
+          voicesVerified: { female: femaleCheck.verified, male: maleCheck.verified },
+          audioBytes: 0,
+          modelUsed: synth.modelUsed,
+          error: "ElevenLabs returned empty audio during voice connection test.",
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        configured: true,
+        authenticated: true,
+        voiceSlot: normalizedSlot,
+        languageCode: lang,
+        voicesReady: { female: femaleCheck.configured, male: maleCheck.configured },
+        voicesVerified: { female: femaleCheck.verified, male: maleCheck.verified },
+        audioBytes,
+        modelUsed: synth.modelUsed,
+        message: `ElevenLabs voice test passed (${normalizedSlot} • ${lang.toUpperCase()} • ${synth.modelUsed})`,
+      };
     } catch {
-      return [];
+      return {
+        ok: false,
+        status: 502,
+        configured: true,
+        authenticated: true,
+        voiceSlot: normalizedSlot,
+        languageCode: lang,
+        voicesReady: { female: femaleCheck.configured, male: maleCheck.configured },
+        voicesVerified: { female: femaleCheck.verified, male: maleCheck.verified },
+        audioBytes: 0,
+        modelUsed: synth.modelUsed || "",
+        error: "Failed to read audio stream from ElevenLabs during connection test.",
+      };
     }
   }
 
@@ -685,13 +960,13 @@ function createVoiceService({
   }
 
   function mapUpstreamError(status, rawBody) {
-    if (status === 401) {
+    if (status === 401 || status === 403) {
       return { status: 401, error: "Invalid ElevenLabs API key configured on the backend." };
     }
     if (status === 429) {
       return { status: 429, error: "ElevenLabs rate limit reached right now. Please try again in a moment." };
     }
-    return { status: status || 502, error: rawBody || "ElevenLabs TTS failed" };
+    return { status: status || 502, error: redactSecrets(rawBody) || "ElevenLabs TTS failed" };
   }
 
   async function synthesizeSpeech({
@@ -747,6 +1022,7 @@ function createVoiceService({
         return {
           ok: true,
           status: 200,
+          voiceSlot: resolvedSlot,
           voiceId: resolvedVoiceId,
           modelUsed: entry.modelUsed,
           languageCode: lang,
@@ -827,6 +1103,7 @@ function createVoiceService({
             return {
               ok: true,
               status: 200,
+              voiceSlot: resolvedSlot,
               voiceId: resolvedVoiceId,
               modelUsed: candidateModel,
               languageCode: lang,
@@ -837,6 +1114,7 @@ function createVoiceService({
           return {
             ok: true,
             status: 200,
+            voiceSlot: resolvedSlot,
             voiceId: resolvedVoiceId,
             modelUsed: candidateModel,
             languageCode: lang,
@@ -859,14 +1137,14 @@ function createVoiceService({
         if (err.code === "UPSTREAM_TIMEOUT") {
           return { ok: false, status: 504, error: "ElevenLabs voice generation timed out. Please try again." };
         }
-        return { ok: false, status: 502, error: err.message || "Failed to reach ElevenLabs API." };
+        return { ok: false, status: 502, error: redactSecrets(err.message) || "Failed to reach ElevenLabs API." };
       }
     }
 
     return {
       ok: false,
       status: lastStatus,
-      error: lastError || "ElevenLabs TTS failed",
+      error: redactSecrets(lastError) || "ElevenLabs TTS failed",
     };
   }
 
@@ -946,9 +1224,14 @@ function createVoiceService({
     normalizeSpeechText,
     getPreferredTtsModel,
     getPreferredSttModel,
+    checkElevenLabsAuth,
     fetchAvailableModels,
     fetchIndianVoiceLibrary,
     getConfiguredVoices,
+    getPublicConfiguredVoices,
+    toPublicVoiceConfig,
+    verifyVoiceSlotAccessible,
+    testVoiceConnection,
     updateVoiceConfig,
     synthesizeSpeech,
     transcribeAudio,

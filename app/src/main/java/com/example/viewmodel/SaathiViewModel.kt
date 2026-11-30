@@ -78,6 +78,7 @@ data class CompanionUiState(
     val isSearchingLibrary: Boolean = false,
     val isSavingBackendVoice: Boolean = false,
     val healthState: BackendHealthState = BackendHealthState.Idle,
+    val voiceTestState: BackendHealthState = BackendHealthState.Idle,
     val isRecordingScribe: Boolean = false,
     val isDeletingAccount: Boolean = false,
     val isGuestSession: Boolean = false,
@@ -1186,12 +1187,12 @@ class SaathiViewModel(
         if (hasConcretePreferredVoiceId) {
             // Do not block the critical TTS path when a concrete Voice ID is already selected;
             // refresh metadata asynchronously in the background if not yet populated.
-            if (_uiState.value.availableVoices.none { it.configured && it.configuredVoiceId.isNotBlank() }) {
+            if (_uiState.value.availableVoices.none { it.configured }) {
                 refreshBackendVoices(cleanUrl)
             }
             return
         }
-        if (_uiState.value.availableVoices.any { it.configured && it.configuredVoiceId.isNotBlank() }) return
+        if (_uiState.value.availableVoices.any { it.configured }) return
         when (val res = voiceBackendClient.fetchConfiguredVoices(cleanUrl)) {
             is VoiceBackendResult.Success -> {
                 _uiState.update {
@@ -1670,7 +1671,12 @@ class SaathiViewModel(
     }
 
     fun testVoiceBackendHealth(url: String) {
-        _uiState.update { it.copy(healthState = BackendHealthState.Checking) }
+        _uiState.update {
+            it.copy(
+                healthState = BackendHealthState.Checking,
+                voiceTestState = BackendHealthState.Idle
+            )
+        }
         viewModelScope.launch {
             prefsRepo.setVoiceBackendUrl(url)
             when (val res = voiceBackendClient.checkHealth(url)) {
@@ -1685,6 +1691,40 @@ class SaathiViewModel(
                 }
                 is VoiceBackendResult.Error -> _uiState.update {
                     it.copy(healthState = BackendHealthState.Failed(res.message))
+                }
+            }
+        }
+    }
+
+    fun testVoiceConnection(urlOverride: String? = null) {
+        val targetUrl = (urlOverride ?: preferences.value.voiceBackendUrl).trim()
+        _uiState.update { it.copy(voiceTestState = BackendHealthState.Checking) }
+        viewModelScope.launch {
+            if (urlOverride != null && targetUrl.isNotBlank()) {
+                prefsRepo.setVoiceBackendUrl(targetUrl)
+            }
+            val prefs = preferences.value
+            when (
+                val res = voiceBackendClient.testVoiceConnection(
+                    baseUrl = targetUrl,
+                    voiceGender = prefs.selectedVoiceGender,
+                    language = prefs.preferredLanguage
+                )
+            ) {
+                is VoiceBackendResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            voiceTestState = BackendHealthState.Ready(res.data),
+                            voiceBackendNotice = null
+                        )
+                    }
+                    refreshBackendVoices(targetUrl)
+                }
+                is VoiceBackendResult.NotConfigured -> _uiState.update {
+                    it.copy(voiceTestState = BackendHealthState.Failed(res.message))
+                }
+                is VoiceBackendResult.Error -> _uiState.update {
+                    it.copy(voiceTestState = BackendHealthState.Failed(res.message))
                 }
             }
         }
