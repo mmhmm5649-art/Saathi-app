@@ -258,7 +258,7 @@ fun OnboardingScreen(
                     Spacer(modifier = Modifier.height(24.dp))
 
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        SaathiLanguage.entries.forEach { lang ->
+                        SaathiLanguage.coreLanguages.forEach { lang ->
                             val isSelected = selectedLanguage == lang
                             OnboardingChoiceCard(
                                 title = "${lang.displayName}  •  ${lang.nativeName}",

@@ -43,6 +43,7 @@ import com.example.ui.screens.VoiceSelectionScreen
 import com.example.ui.theme.SaathiTheme
 import com.example.viewmodel.SaathiViewModel
 import com.example.voice.AndroidSpeechRecognizerManager
+import com.example.voice.AndroidTextToSpeechManager
 import com.example.voice.AudioRecorderManager
 import com.example.voice.VoiceAudioPlayer
 import kotlinx.coroutines.launch
@@ -145,7 +146,8 @@ private fun SaathiAppContent(
                     voiceBackendClient = VoiceBackendClient(app),
                     speechRecognizer = AndroidSpeechRecognizerManager(app),
                     audioRecorder = AudioRecorderManager(app),
-                    audioPlayer = VoiceAudioPlayer(app)
+                    audioPlayer = VoiceAudioPlayer(app),
+                    onDeviceTts = AndroidTextToSpeechManager(app)
                 )
             }
         }
@@ -249,13 +251,14 @@ private fun SaathiAppContent(
                 onTestVoiceConnection = viewModel::testVoiceConnection,
                 onSearchLibrary = viewModel::searchIndianLibraryVoices,
                 onConfigureBackendVoice = viewModel::configureBackendVoice,
-                onRefreshVoices = { viewModel.refreshBackendVoices() }
+                onRefreshVoices = viewModel::refreshOnDeviceTts
             )
         }
 
         composable(SaathiRoutes.LANGUAGE_SELECT) {
             LanguageSelectionScreen(
                 selectedLanguage = preferences.preferredLanguage,
+                onDeviceTtsSnapshot = uiState.onDeviceTtsSnapshot,
                 onSelectLanguage = viewModel::setLanguage,
                 onBack = { navController.popBackStack() }
             )

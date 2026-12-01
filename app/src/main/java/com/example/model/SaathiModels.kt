@@ -47,7 +47,119 @@ enum class SaathiLanguage(
         spokenGreeting = "Hey! How are you doing? How's your day going?",
         greetingTitle = "Hey! I'm SAATHI",
         greetingSubtitle = "I'm right here. Tell me what's going on!"
-    )
+    ),
+    TAMIL(
+        displayName = "Tamil",
+        nativeName = "தமிழ்",
+        isoCode = "ta",
+        localeTag = "ta-IN",
+        badgeCode = "த",
+        sampleUserPrompt = "வணக்கம் சாத்தி, எப்படி இருக்கீங்க?",
+        sampleReply = "வணக்கம்! நான் நல்லா இருக்கேன், நீங்க எப்படி இருக்கீங்க? இன்று நாள் எப்படி போகுது?",
+        spokenGreeting = "வணக்கம்! எப்படி இருக்கீங்க? இன்று நாள் எப்படி போகுது?",
+        greetingTitle = "வணக்கம்! நான் SAATHI",
+        greetingSubtitle = "நான் இங்கேயே இருக்கேன். சொல்லுங்க, என்ன விஷயம்?"
+    ),
+    MALAYALAM(
+        displayName = "Malayalam",
+        nativeName = "മലയാളം",
+        isoCode = "ml",
+        localeTag = "ml-IN",
+        badgeCode = "മ",
+        sampleUserPrompt = "നമസ്കാരം സാത്തി, സുഖമാണോ?",
+        sampleReply = "നമസ്കാരം! എനിക്ക് സുഖമാണ്, നിങ്ങൾക്ക് എങ്ങനെയുണ്ട്? ഇന്നത്തെ ദിവസം എങ്ങനെ പോകുന്നു?",
+        spokenGreeting = "നമസ്കാരം! സുഖമാണോ? ഇന്നത്തെ ദിവസം എങ്ങനെ പോകുന്നു?",
+        greetingTitle = "നമസ്കാരം! ഞാൻ SAATHI",
+        greetingSubtitle = "ഞാൻ ഇവിടെയുണ്ട്. പറയൂ, എന്തൊക്കെയാണ് വിശേഷം?"
+    ),
+    KANNADA(
+        displayName = "Kannada",
+        nativeName = "ಕನ್ನಡ",
+        isoCode = "kn",
+        localeTag = "kn-IN",
+        badgeCode = "ಕ",
+        sampleUserPrompt = "ನಮಸ್ಕಾರ ಸಾಥಿ, ಹೇಗಿದ್ದೀರಾ?",
+        sampleReply = "ನಮಸ್ಕಾರ! ನಾನು ಚೆನ್ನಾಗಿದ್ದೇನೆ, ನೀವು ಹೇಗಿದ್ದೀರಾ? ಇವತ್ತಿನ ದಿನ ಹೇಗೆ ನಡೀತಿದೆ?",
+        spokenGreeting = "ನಮಸ್ಕಾರ! ಹೇಗಿದ್ದೀರಾ? ಇವತ್ತಿನ ದಿನ ಹೇಗೆ ನಡೀತಿದೆ?",
+        greetingTitle = "ನಮಸ್ಕಾರ! ನಾನು SAATHI",
+        greetingSubtitle = "ನಾನು ಇಲ್ಲೇ ಇದ್ದೇನೆ. ಹೇಳಿ, ಏನು ವಿಶೇಷ?"
+    ),
+    PUNJABI(
+        displayName = "Punjabi",
+        nativeName = "ਪੰਜਾਬੀ",
+        isoCode = "pa",
+        localeTag = "pa-IN",
+        badgeCode = "ਪ",
+        sampleUserPrompt = "ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਸਾਥੀ, ਕਿਵੇਂ ਹੋ?",
+        sampleReply = "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਮੈਂ ਬਿਲਕੁਲ ਠੀਕ ਹਾਂ, ਤੁਸੀਂ ਦੱਸੋ ਅੱਜ ਦਾ ਦਿਨ ਕਿਵੇਂ ਚੱਲ ਰਿਹਾ ਹੈ?",
+        spokenGreeting = "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਤੁਸੀਂ ਕਿਵੇਂ ਹੋ? ਅੱਜ ਦਾ ਦਿਨ ਕਿਵੇਂ ਚੱਲ ਰਿਹਾ ਹੈ?",
+        greetingTitle = "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਮੈਂ SAATHI ਹਾਂ",
+        greetingSubtitle = "ਮੈਂ ਇੱਥੇ ਹੀ ਹਾਂ। ਦੱਸੋ, ਕੀ ਹਾਲ-ਚਾਲ ਹੈ?"
+    ),
+    BENGALI(
+        displayName = "Bengali",
+        nativeName = "বাংলা",
+        isoCode = "bn",
+        localeTag = "bn-IN",
+        badgeCode = "ব",
+        sampleUserPrompt = "নমস্কার সাথী, কেমন আছো?",
+        sampleReply = "নমস্কার! আমি খুব ভালো আছি, তুমি কেমন আছো? আজকের দিনটা কেমন কাটছে?",
+        spokenGreeting = "নমস্কার! কেমন আছো? আজকের দিনটা কেমন কাটছে?",
+        greetingTitle = "নমস্কার! আমি SAATHI",
+        greetingSubtitle = "আমি এখানেই আছি। বলো, আজ কী খবর?"
+    ),
+    MARATHI(
+        displayName = "Marathi",
+        nativeName = "मराठी",
+        isoCode = "mr",
+        localeTag = "mr-IN",
+        badgeCode = "म",
+        sampleUserPrompt = "नमस्कार साथी, कसा आहेस?",
+        sampleReply = "नमस्कार! मी अगदी मजेत आहे, तू कसा आहेस? आजचा दिवस कसा चाललाय?",
+        spokenGreeting = "नमस्कार! तू कसा आहेस? आजचा दिवस कसा चाललाय?",
+        greetingTitle = "नमस्कार! मी SAATHI आहे",
+        greetingSubtitle = "मी इथेच आहे. सांग, आज काय विशेष?"
+    ),
+    GUJARATI(
+        displayName = "Gujarati",
+        nativeName = "ગુજરાતી",
+        isoCode = "gu",
+        localeTag = "gu-IN",
+        badgeCode = "ગ",
+        sampleUserPrompt = "નમસ્તે સાથી, કેમ છો?",
+        sampleReply = "નમસ્તે! હું એકદમ મજામાં છું, તમે કેમ છો? આજનો દિવસ કેવો ચાલી રહ્યો છે?",
+        spokenGreeting = "નમસ્તે! તમે કેમ છો? આજનો દિવસ કેવો ચાલી રહ્યો છે?",
+        greetingTitle = "નમસ્તે! હું SAATHI છું",
+        greetingSubtitle = "હું અહીં જ છું. કહો, આજે શું ચાલી રહ્યું છે?"
+    ),
+    BHOJPURI(
+        displayName = "Bhojpuri",
+        nativeName = "भोजपुरी",
+        isoCode = "bho",
+        localeTag = "bho-IN",
+        badgeCode = "भ",
+        sampleUserPrompt = "प्रणाम साथी, का हाल बा?",
+        sampleReply = "प्रणाम! हम त एकदम बढ़िया बानी, रउआ बताव आज के दिन कइसन बीतत बा?",
+        spokenGreeting = "प्रणाम! का हाल बा? आज के दिन कइसन बीतत बा?",
+        greetingTitle = "प्रणाम! हम SAATHI हईं",
+        greetingSubtitle = "हम इहँवे बानी। बताईं, का समाचार बा?"
+    );
+
+    companion object {
+        val coreLanguages: List<SaathiLanguage> = listOf(TELUGU, HINDI, ENGLISH)
+
+        /**
+         * Keeps the compact 3-pill quick language bar clean and uncrowded while always
+         * showing the user's currently selected language if they picked one of the additional languages.
+         */
+        fun quickSwitchLanguages(activeLanguage: SaathiLanguage): List<SaathiLanguage> {
+            return if (activeLanguage in coreLanguages) {
+                coreLanguages
+            } else {
+                listOf(activeLanguage, TELUGU, ENGLISH)
+            }
+        }
+    }
 }
 
 enum class VoiceGender(val displayName: String) {

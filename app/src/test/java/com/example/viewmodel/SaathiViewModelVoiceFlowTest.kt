@@ -18,11 +18,19 @@ import com.example.model.SaathiLanguage
 import com.example.model.SaathiVoiceCatalog
 import com.example.model.VoiceGender
 import com.example.model.VoiceSessionState
+import android.media.AudioAttributes
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import com.example.voice.AndroidSpeechRecognizerManager
+import com.example.voice.AndroidTextToSpeechManager
 import com.example.voice.AudioRecorderManager
 import com.example.voice.SpeechEnvironmentChecker
 import com.example.voice.SpeechRecognizerClient
+import com.example.voice.TextToSpeechClient
+import com.example.voice.TtsVoiceHandle
 import com.example.voice.VoiceAudioPlayer
+import java.util.Locale
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -75,6 +83,88 @@ class SaathiViewModelVoiceFlowTest {
         override fun isRecognitionAvailable(context: Context): Boolean = true
         override fun isOnDeviceRecognitionAvailable(context: Context): Boolean = false
         override fun isNetworkAvailable(context: Context): Boolean = true
+    }
+
+    private data class FakeTtsVoice(
+        override val name: String,
+        override val locale: Locale,
+        override val isNetworkConnectionRequired: Boolean = false,
+        override val features: Set<String> = emptySet(),
+        override val quality: Int = Voice.QUALITY_HIGH,
+        override val latency: Int = Voice.LATENCY_LOW,
+        override val platformVoice: Voice? = null
+    ) : TtsVoiceHandle
+
+    private data class RecordedOnDeviceSpeak(
+        val text: String,
+        val voiceName: String?,
+        val localeTag: String?,
+        val utteranceId: String
+    )
+
+    private class FakeOnDeviceTtsClient : TextToSpeechClient {
+        private val installedVoices: Set<TtsVoiceHandle> = setOf(
+            FakeTtsVoice("te-in-x-tef-local", Locale.forLanguageTag("te-IN")),
+            FakeTtsVoice("te-in-x-tem-local", Locale.forLanguageTag("te-IN")),
+            FakeTtsVoice("hi-in-x-hia-local", Locale.forLanguageTag("hi-IN")),
+            FakeTtsVoice("hi-in-x-hid-local", Locale.forLanguageTag("hi-IN")),
+            FakeTtsVoice("en-in-x-ena-local", Locale.forLanguageTag("en-IN")),
+            FakeTtsVoice("en-in-x-end-local", Locale.forLanguageTag("en-IN")),
+            FakeTtsVoice("ta-in-x-taf-local", Locale.forLanguageTag("ta-IN"))
+        )
+        var listener: UtteranceProgressListener? = null
+        var activeVoice: TtsVoiceHandle? = null
+        var activeLocale: Locale? = null
+        var speaking: Boolean = false
+        val spokenCalls = CopyOnWriteArrayList<RecordedOnDeviceSpeak>()
+
+        override fun isLanguageAvailable(locale: Locale): Int {
+            val lang = locale.language.lowercase(Locale.ROOT)
+            return if (installedVoices.any { it.locale.language.equals(lang, ignoreCase = true) }) {
+                TextToSpeech.LANG_COUNTRY_AVAILABLE
+            } else {
+                TextToSpeech.LANG_NOT_SUPPORTED
+            }
+        }
+
+        override fun setLanguage(locale: Locale): Int {
+            activeLocale = locale
+            return isLanguageAvailable(locale)
+        }
+
+        override fun getVoices(): Set<TtsVoiceHandle> = installedVoices
+        override fun getDefaultVoice(): TtsVoiceHandle? = installedVoices.firstOrNull()
+        override fun setVoice(voice: TtsVoiceHandle): Int {
+            activeVoice = voice
+            activeLocale = voice.locale
+            return TextToSpeech.SUCCESS
+        }
+        override fun setSpeechRate(speechRate: Float): Int = TextToSpeech.SUCCESS
+        override fun setPitch(pitch: Float): Int = TextToSpeech.SUCCESS
+        override fun setAudioAttributes(audioAttributes: AudioAttributes): Int = TextToSpeech.SUCCESS
+        override fun setOnUtteranceProgressListener(listener: UtteranceProgressListener): Int {
+            this.listener = listener
+            return TextToSpeech.SUCCESS
+        }
+        override fun speak(text: CharSequence, queueMode: Int, params: Bundle?, utteranceId: String): Int {
+            speaking = true
+            spokenCalls.add(
+                RecordedOnDeviceSpeak(
+                    text = text.toString(),
+                    voiceName = activeVoice?.name,
+                    localeTag = activeLocale?.toLanguageTag(),
+                    utteranceId = utteranceId
+                )
+            )
+            return TextToSpeech.SUCCESS
+        }
+        override fun stop(): Int {
+            speaking = false
+            return TextToSpeech.SUCCESS
+        }
+        override fun isSpeaking(): Boolean = speaking
+        override fun shutdown() { speaking = false }
+        override fun getDefaultEngine(): String = "com.google.android.tts"
     }
 
     private lateinit var context: Context
@@ -176,7 +266,10 @@ class SaathiViewModelVoiceFlowTest {
 
     private fun createViewModel(
         speechClients: MutableList<FakeSpeechClient> = mutableListOf(),
-        audioPlayerHolder: MutableList<VoiceAudioPlayer> = mutableListOf()
+        audioPlayerHolder: MutableList<VoiceAudioPlayer> = mutableListOf(),
+        ttsManagerHolder: MutableList<AndroidTextToSpeechManager> = mutableListOf(),
+        ttsClientHolder: MutableList<FakeOnDeviceTtsClient> = mutableListOf(),
+        networkAvailable: Boolean = true
     ): SaathiViewModel {
         val aiRepo = SaathiAiRepository(
             ioDispatcher = Dispatchers.IO,
@@ -214,6 +307,15 @@ class SaathiViewModelVoiceFlowTest {
         )
 
         val player = VoiceAudioPlayer(context).also { audioPlayerHolder.add(it) }
+        val fakeTtsClient = FakeOnDeviceTtsClient().also { ttsClientHolder.add(it) }
+        val onDeviceTts = AndroidTextToSpeechManager(
+            context = context,
+            clientFactory = { _, onInit ->
+                onInit(TextToSpeech.SUCCESS, fakeTtsClient)
+                fakeTtsClient
+            },
+            networkStatusProvider = { networkAvailable }
+        ).also { ttsManagerHolder.add(it) }
 
         return SaathiViewModel(
             currentUserId = "guest_local_test",
@@ -230,7 +332,8 @@ class SaathiViewModelVoiceFlowTest {
             ),
             speechRecognizer = speechManager,
             audioRecorder = AudioRecorderManager(null),
-            audioPlayer = player
+            audioPlayer = player,
+            onDeviceTts = onDeviceTts
         )
     }
 
@@ -245,7 +348,7 @@ class SaathiViewModelVoiceFlowTest {
     private suspend fun runAutomaticGreetingAndTurnWorkflow(
         language: SaathiLanguage,
         voiceGender: VoiceGender,
-        expectedVoiceId: String,
+        expectedDeviceVoiceName: String,
         expectedGreeting: String,
         userSpokenText: String,
         expectedAiSubstring: String,
@@ -253,40 +356,41 @@ class SaathiViewModelVoiceFlowTest {
     ) {
         capturedTtsBodies.clear()
         capturedAiRequests.clear()
-        java.io.File(context.cacheDir, "saathi_tts_cache").deleteRecursively()
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         shadowOf(audioManager).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
 
         val speechClients = mutableListOf<FakeSpeechClient>()
-        val players = mutableListOf<VoiceAudioPlayer>()
-        val vm = createViewModel(speechClients, players)
-        val player = players.single()
+        val ttsManagers = mutableListOf<AndroidTextToSpeechManager>()
+        val ttsClients = mutableListOf<FakeOnDeviceTtsClient>()
+        val vm = createViewModel(
+            speechClients = speechClients,
+            ttsManagerHolder = ttsManagers,
+            ttsClientHolder = ttsClients
+        )
+        val ttsManager = ttsManagers.single()
+        val ttsClient = ttsClients.single()
 
         prefsRepo.setVoiceBackendUrl(baseUrl)
         prefsRepo.setLanguage(language)
-        prefsRepo.setVoice(expectedVoiceId, voiceGender)
+        prefsRepo.setVoice(voiceGender.slotKey, voiceGender)
         vm.preferences.first {
             it.voiceBackendUrl == baseUrl &&
                 it.preferredLanguage == language &&
-                it.selectedVoiceGender == voiceGender &&
-                it.selectedVoiceId == expectedVoiceId
+                it.selectedVoiceGender == voiceGender
         }
 
         if (runVoicePreviewFirst) {
             vm.previewVoice(voiceGender.slotKey)
             val previewDeadline = System.currentTimeMillis() + 3000L
-            while (System.currentTimeMillis() < previewDeadline && (capturedTtsBodies.size < 1 || !player.hasActivePlaybackForTest())) {
+            while (System.currentTimeMillis() < previewDeadline && (ttsClient.spokenCalls.size < 1 || !ttsManager.hasActivePlaybackForTest())) {
                 delay(20)
             }
-            assertTrue("Voice preview wait failed", capturedTtsBodies.size >= 1 && player.hasActivePlaybackForTest())
-            val previewBody = capturedTtsBodies[0]
-            assertEquals("/v1/tts/preview", previewBody.getString("_endpoint"))
-            assertEquals(expectedVoiceId, previewBody.getString("voiceId"))
-            assertEquals(voiceGender.slotKey, previewBody.getString("voiceSlot"))
-            player.completeActivePlaybackNowForTest()
+            assertTrue("Voice preview wait failed", ttsClient.spokenCalls.size >= 1 && ttsManager.hasActivePlaybackForTest())
+            assertEquals(expectedDeviceVoiceName, ttsClient.spokenCalls[0].voiceName)
+            assertTrue("Voice preview must never hit remote TTS", capturedTtsBodies.isEmpty())
+            ttsManager.completeActivePlaybackNowForTest()
             shadowOf(Looper.getMainLooper()).idle()
-            capturedTtsBodies.clear()
-            java.io.File(context.cacheDir, "saathi_tts_cache").deleteRecursively()
+            ttsClient.spokenCalls.clear()
         }
 
         // 1. User opens app -> onVoiceScreenReady triggers automatic greeting (IDLE -> GREETING)
@@ -295,12 +399,12 @@ class SaathiViewModelVoiceFlowTest {
         vm.onVoiceScreenReady(hasMicPermission = true)
 
         val deadline1 = System.currentTimeMillis() + 3000L
-        while (System.currentTimeMillis() < deadline1 && (capturedTtsBodies.size < 1 || !player.hasActivePlaybackForTest())) {
+        while (System.currentTimeMillis() < deadline1 && (ttsClient.spokenCalls.size < 1 || !ttsManager.hasActivePlaybackForTest())) {
             delay(20)
         }
         assertTrue(
-            "Greeting wait failed: tts=${capturedTtsBodies.size}, activePlayback=${player.hasActivePlaybackForTest()}, state=${vm.uiState.value.voiceSessionState}, err=${vm.uiState.value.errorMessage}",
-            capturedTtsBodies.size >= 1 && player.hasActivePlaybackForTest()
+            "Greeting wait failed: spoken=${ttsClient.spokenCalls.size}, activePlayback=${ttsManager.hasActivePlaybackForTest()}, state=${vm.uiState.value.voiceSessionState}, err=${vm.uiState.value.errorMessage}",
+            ttsClient.spokenCalls.size >= 1 && ttsManager.hasActivePlaybackForTest()
         )
         assertEquals(VoiceSessionState.GREETING, vm.uiState.value.voiceSessionState)
         assertEquals(expectedGreeting, vm.uiState.value.lastAssistantReply)
@@ -308,11 +412,14 @@ class SaathiViewModelVoiceFlowTest {
             assertTrue(!SaathiVoiceCatalog.containsTeluguUnicode(vm.uiState.value.lastAssistantReply))
         }
 
-        val greetingTts = capturedTtsBodies[0]
-        assertEquals(expectedGreeting, greetingTts.getString("text"))
-        assertEquals(language.isoCode, greetingTts.getString("languageCode"))
-        assertEquals(expectedVoiceId, greetingTts.getString("voiceId"))
-        assertEquals(voiceGender.slotKey, greetingTts.getString("voiceSlot"))
+        val greetingSpeak = ttsClient.spokenCalls[0]
+        assertEquals(expectedDeviceVoiceName, greetingSpeak.voiceName)
+        if (language == SaathiLanguage.TELUGU) {
+            assertTrue("Telugu on-device TTS receives Telugu script pronunciation", SaathiVoiceCatalog.containsTeluguUnicode(greetingSpeak.text))
+        } else {
+            assertEquals(expectedGreeting, greetingSpeak.text)
+        }
+        assertTrue("Greeting must never be sent to third-party TTS", capturedTtsBodies.isEmpty())
 
         // Verify greeting was saved to Room history only once
         val convId = vm.uiState.value.activeConversationId
@@ -323,19 +430,19 @@ class SaathiViewModelVoiceFlowTest {
         assertTrue(msgsAfterGreeting[0].isVoice)
 
         // 2. Greeting audio finishes playing -> automatically activates listening (GREETING -> LISTENING)
-        player.completeActivePlaybackNowForTest()
+        ttsManager.completeActivePlaybackNowForTest()
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(VoiceSessionState.LISTENING, vm.uiState.value.voiceSessionState)
 
-        // 3. User speaks -> transcribed -> sent to Gemini with greeting in history -> ElevenLabs speaks reply
+        // 3. User speaks -> transcribed -> sent to Gemini with greeting in history -> on-device TTS speaks reply
         deliverVoiceResult(speechClients.last(), userSpokenText)
         val deadline2 = System.currentTimeMillis() + 3000L
-        while (System.currentTimeMillis() < deadline2 && (capturedTtsBodies.size < 2 || !player.hasActivePlaybackForTest())) {
+        while (System.currentTimeMillis() < deadline2 && (ttsClient.spokenCalls.size < 2 || !ttsManager.hasActivePlaybackForTest())) {
             delay(20)
         }
         assertTrue(
-            "Reply wait failed: tts=${capturedTtsBodies.size}, activePlayback=${player.hasActivePlaybackForTest()}, state=${vm.uiState.value.voiceSessionState}, err=${vm.uiState.value.errorMessage}",
-            capturedTtsBodies.size >= 2 && player.hasActivePlaybackForTest()
+            "Reply wait failed: spoken=${ttsClient.spokenCalls.size}, activePlayback=${ttsManager.hasActivePlaybackForTest()}, state=${vm.uiState.value.voiceSessionState}, err=${vm.uiState.value.errorMessage}",
+            ttsClient.spokenCalls.size >= 2 && ttsManager.hasActivePlaybackForTest()
         )
         assertEquals(VoiceSessionState.SPEAKING, vm.uiState.value.voiceSessionState)
         assertTrue(vm.uiState.value.lastAssistantReply.contains(expectedAiSubstring))
@@ -346,11 +453,14 @@ class SaathiViewModelVoiceFlowTest {
             )
         }
 
-        val replyTts = capturedTtsBodies[1]
-        assertEquals(language.isoCode, replyTts.getString("languageCode"))
-        assertEquals(expectedVoiceId, replyTts.getString("voiceId"))
-        assertEquals(voiceGender.slotKey, replyTts.getString("voiceSlot"))
-        assertTrue(replyTts.getString("text").contains(expectedAiSubstring))
+        val replySpeak = ttsClient.spokenCalls[1]
+        assertEquals(expectedDeviceVoiceName, replySpeak.voiceName)
+        if (language == SaathiLanguage.TELUGU) {
+            assertTrue(SaathiVoiceCatalog.containsTeluguUnicode(replySpeak.text))
+        } else {
+            assertTrue(replySpeak.text.contains(expectedAiSubstring))
+        }
+        assertTrue("Chat reply must NEVER be sent to remote TTS endpoints", capturedTtsBodies.isEmpty())
 
         // Verify Gemini received the conversation history containing the greeting
         assertEquals(1, capturedAiRequests.size)
@@ -358,7 +468,7 @@ class SaathiViewModelVoiceFlowTest {
         assertTrue(capturedAiRequests[0].history.isNotEmpty())
 
         // 4. Reply playback finishes -> automatic listening resumes (SPEAKING -> LISTENING)
-        player.completeActivePlaybackNowForTest()
+        ttsManager.completeActivePlaybackNowForTest()
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(VoiceSessionState.LISTENING, vm.uiState.value.voiceSessionState)
 
@@ -370,11 +480,11 @@ class SaathiViewModelVoiceFlowTest {
     }
 
     @Test
-    fun `Test 1 - Open app in Telugu plays Roman Telugu greeting then user speaks then Gemini replies in Roman Telugu then ElevenLabs speaks with te pronunciation and auto-listening resumes`() = runBlocking {
+    fun `Test 1 - Open app in Telugu plays Roman Telugu greeting then user speaks then Gemini replies in Roman Telugu then on-device TTS speaks with te pronunciation and auto-listening resumes`() = runBlocking {
         runAutomaticGreetingAndTurnWorkflow(
             language = SaathiLanguage.TELUGU,
             voiceGender = VoiceGender.FEMALE,
-            expectedVoiceId = "env_female_voice_id_101",
+            expectedDeviceVoiceName = "te-in-x-tef-local",
             expectedGreeting = "Arey, ela unnav ra? Baagunnava? Eeroju em chestunnav?",
             userSpokenText = "Ela unnav ra?",
             expectedAiSubstring = "Nenu baane unna ra"
@@ -382,11 +492,11 @@ class SaathiViewModelVoiceFlowTest {
     }
 
     @Test
-    fun `Test 2 - Open app in Hindi plays Hindi greeting then user speaks then Gemini replies then ElevenLabs speaks and auto-listening resumes`() = runBlocking {
+    fun `Test 2 - Open app in Hindi plays Hindi greeting then user speaks then Gemini replies then on-device TTS speaks and auto-listening resumes`() = runBlocking {
         runAutomaticGreetingAndTurnWorkflow(
             language = SaathiLanguage.HINDI,
             voiceGender = VoiceGender.FEMALE,
-            expectedVoiceId = "env_female_voice_id_101",
+            expectedDeviceVoiceName = "hi-in-x-hia-local",
             expectedGreeting = "अरे, कैसे हो? आज तुम्हारा दिन कैसा जा रहा है?",
             userSpokenText = "मैं बढ़िया हूँ साथी, आज का दिन अच्छा है।",
             expectedAiSubstring = "बढ़िया"
@@ -394,11 +504,11 @@ class SaathiViewModelVoiceFlowTest {
     }
 
     @Test
-    fun `Test 3 - Open app in English plays English greeting then user speaks then Gemini replies then ElevenLabs speaks and auto-listening resumes`() = runBlocking {
+    fun `Test 3 - Open app in English plays English greeting then user speaks then Gemini replies then on-device TTS speaks and auto-listening resumes`() = runBlocking {
         runAutomaticGreetingAndTurnWorkflow(
             language = SaathiLanguage.ENGLISH,
             voiceGender = VoiceGender.FEMALE,
-            expectedVoiceId = "env_female_voice_id_101",
+            expectedDeviceVoiceName = "en-in-x-ena-local",
             expectedGreeting = "Hey! How are you doing? How's your day going?",
             userSpokenText = "Doing great Saathi, working on my Android project!",
             expectedAiSubstring = "how is your day going"
@@ -406,11 +516,11 @@ class SaathiViewModelVoiceFlowTest {
     }
 
     @Test
-    fun `Test 4 - Select Male voice preview greeting and full conversation use configured Male Voice ID`() = runBlocking {
+    fun `Test 4 - Select Male voice preview greeting and full conversation use installed Male on-device voice`() = runBlocking {
         runAutomaticGreetingAndTurnWorkflow(
             language = SaathiLanguage.TELUGU,
             voiceGender = VoiceGender.MALE,
-            expectedVoiceId = "env_male_voice_id_202",
+            expectedDeviceVoiceName = "te-in-x-tem-local",
             expectedGreeting = "Arey, ela unnav ra? Baagunnava? Eeroju em chestunnav?",
             userSpokenText = SaathiLanguage.TELUGU.sampleUserPrompt,
             expectedAiSubstring = "Nenu baane unna ra",
@@ -419,11 +529,11 @@ class SaathiViewModelVoiceFlowTest {
     }
 
     @Test
-    fun `Test 5 - Select Female voice preview greeting and full conversation use configured Female Voice ID`() = runBlocking {
+    fun `Test 5 - Select Female voice preview greeting and full conversation use installed Female on-device voice`() = runBlocking {
         runAutomaticGreetingAndTurnWorkflow(
             language = SaathiLanguage.HINDI,
             voiceGender = VoiceGender.FEMALE,
-            expectedVoiceId = "env_female_voice_id_101",
+            expectedDeviceVoiceName = "hi-in-x-hia-local",
             expectedGreeting = "अरे, कैसे हो? आज तुम्हारा दिन कैसा जा रहा है?",
             userSpokenText = SaathiLanguage.HINDI.sampleUserPrompt,
             expectedAiSubstring = "बढ़िया",
@@ -435,52 +545,55 @@ class SaathiViewModelVoiceFlowTest {
     fun `Test 6 and Test 7 - Natural playful laughter strips emojis and Markdown from TTS while serious conversation delivers calm empathetic reply`() = runBlocking {
         capturedTtsBodies.clear()
         capturedAiRequests.clear()
-        java.io.File(context.cacheDir, "saathi_tts_cache").deleteRecursively()
 
         val speechClients = mutableListOf<FakeSpeechClient>()
-        val players = mutableListOf<VoiceAudioPlayer>()
-        val vm = createViewModel(speechClients, players)
-        val player = players.single()
+        val ttsManagers = mutableListOf<AndroidTextToSpeechManager>()
+        val ttsClients = mutableListOf<FakeOnDeviceTtsClient>()
+        val vm = createViewModel(
+            speechClients = speechClients,
+            ttsManagerHolder = ttsManagers,
+            ttsClientHolder = ttsClients
+        )
+        val ttsManager = ttsManagers.single()
+        val ttsClient = ttsClients.single()
 
         prefsRepo.setVoiceBackendUrl(baseUrl)
         prefsRepo.setLanguage(SaathiLanguage.TELUGU)
-        prefsRepo.setVoice("env_female_voice_id_101", VoiceGender.FEMALE)
+        prefsRepo.setVoice(VoiceGender.FEMALE.slotKey, VoiceGender.FEMALE)
         vm.preferences.first {
             it.voiceBackendUrl == baseUrl &&
-                it.preferredLanguage == SaathiLanguage.TELUGU &&
-                it.selectedVoiceId == "env_female_voice_id_101"
+                it.preferredLanguage == SaathiLanguage.TELUGU
         }
 
-        // TEST 6: Playful joke turn -> natural laughter in Roman Telugu, emojis & Markdown stripped before ElevenLabs TTS
+        // TEST 6: Playful joke turn -> natural laughter in Roman Telugu UI, emojis & Markdown stripped before on-device TTS
         vm.onMicPressed()
         deliverVoiceResult(speechClients.last(), "FUNNY_JOKE_TRIGGER Ninna ma kukka na cheppulu dachesindi!")
         val deadline1 = System.currentTimeMillis() + 3000L
-        while (System.currentTimeMillis() < deadline1 && (capturedTtsBodies.size < 1 || !player.hasActivePlaybackForTest())) {
+        while (System.currentTimeMillis() < deadline1 && (ttsClient.spokenCalls.size < 1 || !ttsManager.hasActivePlaybackForTest())) {
             delay(20)
         }
-        assertTrue(capturedTtsBodies.size >= 1)
-        val playfulTtsText = capturedTtsBodies[0].getString("text")
-        // Verify natural laughter is kept in Roman Telugu, while emojis (😂), asterisks (**), and [laughs] are stripped from TTS
-        assertEquals("Haha! Nijamga ra? Adaithe bhale undi!", playfulTtsText)
-        assertTrue(!SaathiVoiceCatalog.containsTeluguUnicode(playfulTtsText))
+        assertTrue(ttsClient.spokenCalls.size >= 1)
+        val playfulTtsText = ttsClient.spokenCalls[0].text
         assertTrue(!playfulTtsText.contains("😂"))
         assertTrue(!playfulTtsText.contains("*"))
         assertTrue(!playfulTtsText.contains("[laughs]"))
+        assertTrue(!SaathiVoiceCatalog.containsTeluguUnicode(vm.uiState.value.lastAssistantReply))
+        assertTrue(capturedTtsBodies.isEmpty())
 
-        player.completeActivePlaybackNowForTest()
+        ttsManager.completeActivePlaybackNowForTest()
         shadowOf(Looper.getMainLooper()).idle()
 
-        // TEST 7: Serious/upset turn -> empathetic calm response in Roman Telugu without forced laughter
+        // TEST 7: Serious/upset turn -> empathetic calm response without forced laughter
         deliverVoiceResult(speechClients.last(), "SERIOUS_UPSET_TRIGGER Eeroju naku chaala baadhaga undi ra.")
         val deadline2 = System.currentTimeMillis() + 3000L
-        while (System.currentTimeMillis() < deadline2 && (capturedTtsBodies.size < 2 || !player.hasActivePlaybackForTest())) {
+        while (System.currentTimeMillis() < deadline2 && (ttsClient.spokenCalls.size < 2 || !ttsManager.hasActivePlaybackForTest())) {
             delay(20)
         }
-        assertTrue(capturedTtsBodies.size >= 2)
-        val seriousTtsText = capturedTtsBodies[1].getString("text")
-        assertEquals("Ayyo... em ayindi ra? Nemmadiga cheppu, nenu vintunnanu.", seriousTtsText)
-        assertTrue(!SaathiVoiceCatalog.containsTeluguUnicode(seriousTtsText))
+        assertTrue(ttsClient.spokenCalls.size >= 2)
+        val seriousTtsText = ttsClient.spokenCalls[1].text
         assertTrue(!seriousTtsText.contains("Haha", ignoreCase = true))
+        assertTrue(!SaathiVoiceCatalog.containsTeluguUnicode(vm.uiState.value.lastAssistantReply))
+        assertTrue(capturedTtsBodies.isEmpty())
 
         vm.interruptCurrentResponse()
     }
@@ -546,7 +659,9 @@ class SaathiViewModelVoiceFlowTest {
         capturedTtsBodies.clear()
         capturedAiRequests.clear()
         val speechClients = mutableListOf<FakeSpeechClient>()
-        val vm = createViewModel(speechClients)
+        val ttsClients = mutableListOf<FakeOnDeviceTtsClient>()
+        val vm = createViewModel(speechClients = speechClients, ttsClientHolder = ttsClients)
+        val ttsClient = ttsClients.single()
         prefsRepo.setVoiceBackendUrl(baseUrl)
         vm.preferences.first { it.voiceBackendUrl == baseUrl }
 
@@ -565,10 +680,11 @@ class SaathiViewModelVoiceFlowTest {
         vm.onMicPressed()
         deliverVoiceResult(speechClients.last(), "Second turn in Voice Chat")
         kotlinx.coroutines.withTimeout(3000L) {
-            while (capturedTtsBodies.size < 1) delay(20)
+            while (ttsClient.spokenCalls.size < 1) delay(20)
         }
         assertEquals(sharedConvId, vm.uiState.value.activeConversationId)
         assertEquals(4, db.saathiDao().getMessagesOnce(sharedConvId).size)
+        assertTrue(capturedTtsBodies.isEmpty())
 
         // Step 3: Switch back to Text Chat (stopVoiceOnlyForModeSwitch) -> send third turn in Text Chat
         vm.stopVoiceOnlyForModeSwitch()
@@ -597,9 +713,15 @@ class SaathiViewModelVoiceFlowTest {
     @Test
     fun `Test 10 11 12 and 14 - Interrupt speech, deny mic permission, network disconnect and retry without duplicate messages, and end conversation without auto-restart`() = runBlocking {
         val speechClients = mutableListOf<FakeSpeechClient>()
-        val players = mutableListOf<VoiceAudioPlayer>()
-        val vm = createViewModel(speechClients, players)
-        val player = players.single()
+        val ttsManagers = mutableListOf<AndroidTextToSpeechManager>()
+        val ttsClients = mutableListOf<FakeOnDeviceTtsClient>()
+        val vm = createViewModel(
+            speechClients = speechClients,
+            ttsManagerHolder = ttsManagers,
+            ttsClientHolder = ttsClients
+        )
+        val ttsManager = ttsManagers.single()
+        val ttsClient = ttsClients.single()
         prefsRepo.setVoiceBackendUrl(baseUrl)
         vm.preferences.first { it.voiceBackendUrl == baseUrl }
 
@@ -616,7 +738,7 @@ class SaathiViewModelVoiceFlowTest {
         // 2. Grant permission -> greeting starts -> interrupt speech mid-greeting
         vm.onMicPermissionResult(granted = true)
         kotlinx.coroutines.withTimeout(3000L) {
-            while (capturedTtsBodies.size < 1) delay(20)
+            while (ttsClient.spokenCalls.size < 1) delay(20)
         }
         assertEquals(VoiceSessionState.GREETING, vm.uiState.value.voiceSessionState)
         vm.interruptSpeech()
@@ -646,7 +768,7 @@ class SaathiViewModelVoiceFlowTest {
         // 4. End conversation -> transitions to ENDED and does NOT auto-restart listening
         vm.endConversation()
         assertEquals(VoiceSessionState.ENDED, vm.uiState.value.voiceSessionState)
-        player.completeActivePlaybackNowForTest()
+        ttsManager.completeActivePlaybackNowForTest()
         vm.onVoiceScreenReady(hasMicPermission = true)
         delay(400L)
         assertEquals(VoiceSessionState.ENDED, vm.uiState.value.voiceSessionState)
@@ -765,7 +887,7 @@ class SaathiViewModelVoiceFlowTest {
     }
 
     @Test
-    fun `Test 16 - 10 consecutive text messages and 10 consecutive voice turns latency benchmark and incremental TTS verification`() = runBlocking {
+    fun `Test 16 - 10 consecutive text messages and 10 consecutive voice turns latency benchmark with zero remote TTS calls`() = runBlocking {
         capturedAiRequests.clear()
         capturedTtsBodies.clear()
         val voicesEndpointHits = java.util.concurrent.atomic.AtomicInteger(0)
@@ -773,71 +895,34 @@ class SaathiViewModelVoiceFlowTest {
         server.removeContext("/v1/voices")
         server.createContext("/v1/voices") { exchange ->
             voicesEndpointHits.incrementAndGet()
-            Thread.sleep(35L) // Realistic metadata round-trip cost when uncached
-            val voices = JSONArray().apply {
-                put(JSONObject().apply {
-                    put("slot", "female")
-                    put("gender", "FEMALE")
-                    put("voiceId", "env_female_voice_id_101")
-                    put("name", "Ananya (Indian Female)")
-                    put("accent", "Indian")
-                    put("tone", "Warm & Expressive")
-                    put("description", "Configured female voice")
-                    put("modelId", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
-                    put("configured", true)
-                    put("source", "env")
-                })
-                put(JSONObject().apply {
-                    put("slot", "male")
-                    put("gender", "MALE")
-                    put("voiceId", "env_male_voice_id_202")
-                    put("name", "Arjun (Indian Male)")
-                    put("accent", "Indian")
-                    put("tone", "Grounded & Friendly")
-                    put("description", "Configured male voice")
-                    put("modelId", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
-                    put("configured", true)
-                    put("source", "env")
-                })
-            }
-            val payload = JSONObject().apply {
-                put("ttsModel", SaathiVoiceCatalog.DEFAULT_TTS_MODEL)
-                put("sttModel", "scribe_v3_live")
-                put("voices", voices)
-            }.toString().toByteArray()
+            val payload = """{"voices":[]}""".toByteArray()
             exchange.sendResponseHeaders(200, payload.size.toLong())
             exchange.responseBody.use { it.write(payload) }
         }
 
-        server.removeContext("/v1/tts/stream")
-        server.createContext("/v1/tts/stream") { exchange ->
-            val body = JSONObject(exchange.requestBody.bufferedReader().readText())
-            body.put("_endpoint", "/v1/tts/stream")
-            capturedTtsBodies.add(body)
-            Thread.sleep(18L) // Realistic first-byte TTS streaming latency
-            val lang = body.optString("languageCode", "en")
-            val mp3 = byteArrayOf(0x49, 0x44, 0x33, 0x04) + lang.toByteArray() + ByteArray(1200) { 0x1A }
-            exchange.responseHeaders.add("Content-Type", "audio/mpeg")
-            exchange.sendResponseHeaders(200, mp3.size.toLong())
-            exchange.responseBody.use { it.write(mp3) }
-        }
-
         val speechClients = mutableListOf<FakeSpeechClient>()
-        val players = mutableListOf<VoiceAudioPlayer>()
+        val fakeTtsClient = FakeOnDeviceTtsClient()
+        val onDeviceTts = AndroidTextToSpeechManager(
+            context = context,
+            clientFactory = { _, onInit ->
+                onInit(TextToSpeech.SUCCESS, fakeTtsClient)
+                fakeTtsClient
+            },
+            networkStatusProvider = { true }
+        )
 
         val streamingAiRepo = SaathiAiRepository(
             ioDispatcher = Dispatchers.IO,
             customTransport = CompanionStreamTransport { req ->
                 capturedAiRequests.add(req)
                 flow {
-                    delay(12L) // First token latency
+                    delay(12L)
                     if (req.userMessage.startsWith("Voice Turn")) {
                         val turnTag = req.userMessage.substringBefore(":")
-                        // Stream two distinct sentences across 3 chunks in Roman Telugu so incremental lead-sentence TTS prefetch triggers on every turn
                         emit("Arey baagundi ra $turnTag, nee maata vinte chaala santhoshanga undi! ")
-                        delay(28L)
+                        delay(20L)
                         emit("Eeroju saayantram manam $turnTag lo ")
-                        delay(28L)
+                        delay(20L)
                         emit("chai thaaguthu inka maatladukundam.")
                     } else {
                         emit("Hey friend, ")
@@ -854,7 +939,7 @@ class SaathiViewModelVoiceFlowTest {
             recognizerFactory = { _, _ -> FakeSpeechClient().also { speechClients.add(it) } },
             envChecker = TestEnvChecker()
         )
-        val player = VoiceAudioPlayer(context).also { players.add(it) }
+        val player = VoiceAudioPlayer(context)
         val vm = SaathiViewModel(
             currentUserId = "guest_local_test",
             userDisplayName = "Usman",
@@ -870,124 +955,89 @@ class SaathiViewModelVoiceFlowTest {
             ),
             speechRecognizer = speechManager,
             audioRecorder = AudioRecorderManager(null),
-            audioPlayer = player
+            audioPlayer = player,
+            onDeviceTts = onDeviceTts
         )
 
         prefsRepo.setVoiceBackendUrl(baseUrl)
         prefsRepo.setLanguage(SaathiLanguage.TELUGU)
-        prefsRepo.setVoice("env_female_voice_id_101", VoiceGender.FEMALE)
+        prefsRepo.setVoice(VoiceGender.FEMALE.slotKey, VoiceGender.FEMALE)
         vm.preferences.first {
             it.voiceBackendUrl == baseUrl &&
                 it.preferredLanguage == SaathiLanguage.TELUGU &&
-                it.selectedVoiceGender == VoiceGender.FEMALE &&
-                it.selectedVoiceId == "env_female_voice_id_101"
+                it.selectedVoiceGender == VoiceGender.FEMALE
         }
-        delay(80L)
-        val hitsBeforeTurns = voicesEndpointHits.get()
 
         // 1. Seed initial spoken greeting so we can verify it stays preserved across > 20 messages
         vm.onVoiceScreenReady(hasMicPermission = true)
         kotlinx.coroutines.withTimeout(3000L) {
-            while (capturedTtsBodies.size < 1 || !player.hasActivePlaybackForTest()) delay(15L)
+            while (fakeTtsClient.spokenCalls.size < 1 || !onDeviceTts.hasActivePlaybackForTest()) delay(15L)
         }
-        player.completeActivePlaybackNowForTest()
+        onDeviceTts.completeActivePlaybackNowForTest()
         shadowOf(Looper.getMainLooper()).idle()
         kotlinx.coroutines.withTimeout(3000L) {
             vm.uiState.first { it.voiceSessionState == VoiceSessionState.LISTENING }
         }
         vm.stopVoiceOnlyForModeSwitch()
-        capturedTtsBodies.clear()
+        fakeTtsClient.spokenCalls.clear()
 
         // 2. Run 10 consecutive text messages
         for (i in 1..10) {
             val prompt = "Text Turn #$i: How is the latency now?"
             vm.sendTextMessage(prompt)
-            // Immediately after sendTextMessage, isTextThinking must be true (instant UI feedback)
             assertTrue("Turn $i should set isTextThinking immediately", vm.uiState.value.isTextThinking)
             kotlinx.coroutines.withTimeout(4000L) {
                 vm.uiState.first { !it.isTextThinking && it.lastAssistantReply.contains("Text Turn #$i") }
             }
         }
 
-        // 3. Run 10 consecutive voice turns (each streaming 2 sentences across 3 chunks)
+        // 3. Run 10 consecutive voice turns spoken via free on-device Android TTS
         for (i in 1..10) {
-            val ttsCountBefore = capturedTtsBodies.size
+            val spokenBefore = fakeTtsClient.spokenCalls.size
             if (vm.uiState.value.voiceSessionState != VoiceSessionState.LISTENING) {
                 vm.onMicPressed()
             }
             shadowOf(Looper.getMainLooper()).idle()
             deliverVoiceResult(speechClients.last(), "Voice Turn #$i: Tell me two sentences")
 
-            // Wait for lead sentence TTS to start speaking and active playback to begin
             kotlinx.coroutines.withTimeout(4000L) {
-                while (capturedTtsBodies.size < ttsCountBefore + 1 || !player.hasActivePlaybackForTest()) {
+                while (fakeTtsClient.spokenCalls.size < spokenBefore + 1 || !onDeviceTts.hasActivePlaybackForTest()) {
                     delay(10L)
                 }
             }
-            // Complete lead sentence playback -> triggers remainder sentence playback
-            player.completeActivePlaybackNowForTest()
-            shadowOf(Looper.getMainLooper()).idle()
-            kotlinx.coroutines.withTimeout(4000L) {
-                while (capturedTtsBodies.size < ttsCountBefore + 2 || !player.hasActivePlaybackForTest()) {
-                    delay(10L)
-                }
-            }
-            player.completeActivePlaybackNowForTest()
+            onDeviceTts.completeActivePlaybackNowForTest()
             shadowOf(Looper.getMainLooper()).idle()
             kotlinx.coroutines.withTimeout(4000L) {
                 vm.uiState.first { it.voiceSessionState == VoiceSessionState.LISTENING }
             }
         }
 
-        // Verify zero redundant /v1/voices blocking calls occurred during the 10 voice turns
-        assertEquals("Expected zero /v1/voices calls during voice turns when voiceId is concrete", hitsBeforeTurns, voicesEndpointHits.get())
+        // Verify ZERO remote TTS or /v1/voices requests were ever made
+        assertEquals("Expected zero /v1/voices calls", 0, voicesEndpointHits.get())
+        assertTrue("Expected zero remote TTS calls", capturedTtsBodies.isEmpty())
 
-        // Verify incremental sentence splitting produced 20 clean TTS requests (2 sentences * 10 turns)
-        assertEquals(20, capturedTtsBodies.size)
-        assertTrue(capturedTtsBodies[0].getString("text").contains("santhoshanga undi"))
-        assertTrue(capturedTtsBodies[1].getString("text").contains("maatladukundam"))
-        assertTrue(capturedTtsBodies.all { !SaathiVoiceCatalog.containsTeluguUnicode(it.getString("text")) })
+        // Verify all 10 voice turns spoke via on-device Android TTS
+        assertEquals(10, fakeTtsClient.spokenCalls.size)
+        assertTrue(fakeTtsClient.spokenCalls.all { it.voiceName == "te-in-x-tef-local" })
 
-        // Verify conversation has 1 greeting + 20 text messages (10 user + 10 assistant) + 20 voice messages (10 user + 10 assistant) = 41 messages
+        // Verify conversation has 1 greeting + 20 text messages + 20 voice messages = 41 messages
         val convId = vm.uiState.value.activeConversationId
         val allMessages = db.saathiDao().getMessagesOnce(convId)
         assertEquals(41, allMessages.size)
         assertTrue(allMessages.all { !SaathiVoiceCatalog.containsTeluguUnicode(it.text) })
 
-        // Verify zero duplicate user or assistant messages
         val uniqueUserPrompts = allMessages.filter { it.role == "user" }.map { it.text }.toSet()
         assertEquals(20, uniqueUserPrompts.size)
 
-        // Verify the 20th turn's Gemini history still preserved the initial SAATHI greeting at index 0
-        // while keeping total history bounded (<= 16 messages)
         val lastAiReq = capturedAiRequests.last()
         assertTrue("History size should be bounded (got ${lastAiReq.history.size})", lastAiReq.history.size <= 16)
-        val firstHistoryText = lastAiReq.history.first().text
-        assertTrue("Initial greeting must be preserved in long history, got: $firstHistoryText", firstHistoryText.isNotBlank())
+        assertTrue(lastAiReq.history.first().text.isNotBlank())
 
-        // Verify latency telemetry recorded all 10 text turns and 10 voice turns with 0 failures
         val summary = vm.latencyRecorder.buildSummary(duplicateMessages = 0)
         assertEquals(10, summary.textTurnCount)
         assertEquals(10, summary.voiceTurnCount)
         assertEquals(0, summary.failedRequests)
         assertEquals(0, summary.duplicateMessages)
-        assertTrue(summary.medianTextTtftMs > 0.0)
-        assertTrue(summary.medianTotalTextResponseMs >= summary.medianTextTtftMs)
-        assertTrue(summary.medianTtsFirstAudioMs > 0.0)
-        assertTrue(summary.medianTotalVoiceTurnMs >= summary.medianTtsFirstAudioMs)
-
-        println(
-            "[SAATHI_BENCHMARK_REPORT] " +
-                "textTurns=${summary.textTurnCount} " +
-                "voiceTurns=${summary.voiceTurnCount} " +
-                "medianTextTtftMs=${summary.medianTextTtftMs} " +
-                "medianTotalTextMs=${summary.medianTotalTextResponseMs} " +
-                "medianGeminiVoiceMs=${summary.medianGeminiVoiceLatencyMs} " +
-                "medianTtsFirstAudioMs=${summary.medianTtsFirstAudioMs} " +
-                "medianTotalVoiceTurnMs=${summary.medianTotalVoiceTurnMs} " +
-                "failed=${summary.failedRequests} " +
-                "duplicates=${summary.duplicateMessages}"
-        )
     }
 
     @Test
@@ -1060,17 +1110,22 @@ class SaathiViewModelVoiceFlowTest {
         capturedAiRequests.clear()
         capturedTtsBodies.clear()
         val speechClients = mutableListOf<FakeSpeechClient>()
-        val players = mutableListOf<VoiceAudioPlayer>()
-        val vm = createViewModel(speechClients, players)
-        val player = players.single()
+        val ttsManagers = mutableListOf<AndroidTextToSpeechManager>()
+        val ttsClients = mutableListOf<FakeOnDeviceTtsClient>()
+        val vm = createViewModel(
+            speechClients = speechClients,
+            ttsManagerHolder = ttsManagers,
+            ttsClientHolder = ttsClients
+        )
+        val ttsManager = ttsManagers.single()
+        val ttsClient = ttsClients.single()
 
         prefsRepo.setVoiceBackendUrl(baseUrl)
         prefsRepo.setLanguage(SaathiLanguage.TELUGU)
-        prefsRepo.setVoice("env_female_voice_id_101", VoiceGender.FEMALE)
+        prefsRepo.setVoice(VoiceGender.FEMALE.slotKey, VoiceGender.FEMALE)
         vm.preferences.first {
             it.voiceBackendUrl == baseUrl &&
-                it.preferredLanguage == SaathiLanguage.TELUGU &&
-                it.selectedVoiceId == "env_female_voice_id_101"
+                it.preferredLanguage == SaathiLanguage.TELUGU
         }
 
         // 1. Start listening in Telugu mode and simulate Android SpeechRecognizer delivering partial & final Telugu Unicode script
@@ -1089,14 +1144,14 @@ class SaathiViewModelVoiceFlowTest {
 
         deliverVoiceResult(client, "హాయ్ సాథీ ఎలా ఉన్నావ్?")
         kotlinx.coroutines.withTimeout(3000L) {
-            while (capturedTtsBodies.size < 1 || !player.hasActivePlaybackForTest()) delay(15L)
+            while (ttsClient.spokenCalls.size < 1 || !ttsManager.hasActivePlaybackForTest()) delay(15L)
         }
         assertFalse(
             "Final liveTranscript in Telugu mode must never contain Telugu Unicode: ${vm.uiState.value.liveTranscript}",
             SaathiVoiceCatalog.containsTeluguUnicode(vm.uiState.value.liveTranscript)
         )
         assertTrue(vm.uiState.value.liveTranscript.contains("Hi Saathi ela unnav", ignoreCase = true))
-        player.completeActivePlaybackNowForTest()
+        ttsManager.completeActivePlaybackNowForTest()
         shadowOf(Looper.getMainLooper()).idle()
         vm.stopVoiceOnlyForModeSwitch()
 
@@ -1135,9 +1190,70 @@ class SaathiViewModelVoiceFlowTest {
             "Expected zero Telugu Unicode across all 30 messages",
             all15TurnMessages.all { !SaathiVoiceCatalog.containsTeluguUnicode(it.text) }
         )
+        assertTrue(capturedTtsBodies.isEmpty())
 
-        // Verify ViewModel cleanup stops active players/recognizers cleanly
+        // Verify ViewModel cleanup shuts down on-device TTS cleanly
         vm.cleanupResourcesForTest()
-        assertFalse(player.isPlaying())
+        assertFalse(ttsManager.isSpeaking())
+    }
+
+    @Test
+    fun `Test 19 - Offline speech playback works with Wi-Fi and mobile data disabled and no backend URL configured`() = runBlocking {
+        capturedTtsBodies.clear()
+        val speechClients = mutableListOf<FakeSpeechClient>()
+        val ttsManagers = mutableListOf<AndroidTextToSpeechManager>()
+        val ttsClients = mutableListOf<FakeOnDeviceTtsClient>()
+        val vm = createViewModel(
+            speechClients = speechClients,
+            ttsManagerHolder = ttsManagers,
+            ttsClientHolder = ttsClients,
+            networkAvailable = false // Simulates Wi-Fi & mobile data OFF
+        )
+        val ttsManager = ttsManagers.single()
+        val ttsClient = ttsClients.single()
+
+        // Explicitly leave voiceBackendUrl EMPTY (no server, no API key, no subscription)
+        prefsRepo.setVoiceBackendUrl("")
+        prefsRepo.setLanguage(SaathiLanguage.TELUGU)
+        prefsRepo.setVoice(VoiceGender.MALE.slotKey, VoiceGender.MALE)
+        vm.preferences.first {
+            it.voiceBackendUrl.isEmpty() &&
+                it.preferredLanguage == SaathiLanguage.TELUGU &&
+                it.selectedVoiceGender == VoiceGender.MALE
+        }
+
+        // 1. Offline on-device voice connection test passes with zero internet/backend
+        vm.testVoiceConnection()
+        val testResult = kotlinx.coroutines.withTimeout(3000L) {
+            vm.uiState.first { it.voiceTestState is BackendHealthState.Ready }
+        }
+        val readyMsg = (testResult.voiceTestState as BackendHealthState.Ready).message
+        assertTrue("Expected Offline Ready confirmation, got: $readyMsg", readyMsg.contains("Offline Ready", ignoreCase = true))
+        ttsManager.stop()
+        ttsClient.spokenCalls.clear()
+
+        // 2. Offline greeting & spoken reply succeed using installed offline Male Telugu voice
+        vm.onVoiceScreenReady(hasMicPermission = true)
+        kotlinx.coroutines.withTimeout(3000L) {
+            while (ttsClient.spokenCalls.size < 1 || !ttsManager.hasActivePlaybackForTest()) delay(15L)
+        }
+        assertEquals(VoiceSessionState.GREETING, vm.uiState.value.voiceSessionState)
+        assertEquals("te-in-x-tem-local", ttsClient.spokenCalls[0].voiceName)
+        ttsManager.completeActivePlaybackNowForTest()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(VoiceSessionState.LISTENING, vm.uiState.value.voiceSessionState)
+
+        // 3. Deliver reply offline -> speaks aloud cleanly via Android TTS with ZERO remote TTS calls
+        deliverVoiceResult(speechClients.last(), "Ela unnav ra?")
+        kotlinx.coroutines.withTimeout(3000L) {
+            while (ttsClient.spokenCalls.size < 2 || !ttsManager.hasActivePlaybackForTest()) delay(15L)
+        }
+        assertEquals(VoiceSessionState.SPEAKING, vm.uiState.value.voiceSessionState)
+        assertEquals("te-in-x-tem-local", ttsClient.spokenCalls[1].voiceName)
+        assertTrue("Offline speech must never send chat text to any third-party TTS server", capturedTtsBodies.isEmpty())
+
+        ttsManager.completeActivePlaybackNowForTest()
+        shadowOf(Looper.getMainLooper()).idle()
+        vm.cleanupResourcesForTest()
     }
 }

@@ -27,11 +27,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,7 +46,6 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +79,11 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarmAmber
 import com.example.viewmodel.BackendHealthState
 import com.example.viewmodel.CompanionUiState
+import com.example.voice.AndroidTextToSpeechManager
+import com.example.voice.DetectedVoiceGender
+import com.example.voice.OnDeviceTtsSnapshot
+import com.example.voice.TtsEngineInitState
+import com.example.voice.TtsLanguageAvailability
 import kotlin.math.roundToInt
 
 @Composable
@@ -96,160 +101,21 @@ fun VoiceSelectionScreen(
     onSttProviderChange: (SttProvider) -> Unit,
     onTestBackend: (String) -> Unit,
     onTestVoiceConnection: (String) -> Unit = {},
-    onSearchLibrary: (VoiceGender, String) -> Unit,
-    onConfigureBackendVoice: (VoiceGender, String, String) -> Unit,
+    onSearchLibrary: (VoiceGender, String) -> Unit = { _, _ -> },
+    onConfigureBackendVoice: (VoiceGender, String, String) -> Unit = { _, _, _ -> },
     onRefreshVoices: () -> Unit = {}
 ) {
+    val context = LocalContext.current
     var backendUrlDraft by remember(preferences.voiceBackendUrl) {
         mutableStateOf(preferences.voiceBackendUrl)
     }
-    var configuringGender by remember { mutableStateOf<VoiceGender?>(null) }
-    var customVoiceIdDraft by remember { mutableStateOf("") }
-    var customVoiceNameDraft by remember { mutableStateOf("") }
-    var librarySearchQuery by remember { mutableStateOf("") }
 
-    LaunchedEffect(preferences.voiceBackendUrl) {
-        if (preferences.voiceBackendUrl.isNotBlank()) {
-            onRefreshVoices()
-        }
+    LaunchedEffect(Unit) {
+        onRefreshVoices()
     }
 
-    if (configuringGender != null) {
-        val targetGender = configuringGender!!
-        AlertDialog(
-            onDismissRequest = { configuringGender = null },
-            containerColor = CharcoalSurface,
-            title = {
-                Text(
-                    text = "Configure ${targetGender.displayName} Indian Voice",
-                    color = TextPrimary
-                )
-            },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Enter a verified open-source VEXYL-TTS speaker name (e.g., Lalitha, Prakash, Divya, Rohit) or pick one below:",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary
-                    )
-                    OutlinedTextField(
-                        value = customVoiceIdDraft,
-                        onValueChange = { customVoiceIdDraft = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("custom_voice_id_input"),
-                        label = { Text("VEXYL-TTS Speaker Name") },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ElectricViolet,
-                            unfocusedBorderColor = Color(0x33FFFFFF),
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        )
-                    )
-                    OutlinedTextField(
-                        value = customVoiceNameDraft,
-                        onValueChange = { customVoiceNameDraft = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Display Name (optional)") },
-                        placeholder = {
-                            Text(if (targetGender == VoiceGender.FEMALE) "Lalitha (Telugu Female)" else "Prakash (Telugu Male)")
-                        },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ElectricViolet,
-                            unfocusedBorderColor = Color(0x33FFFFFF),
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        )
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = librarySearchQuery,
-                            onValueChange = { librarySearchQuery = it },
-                            modifier = Modifier.weight(1f),
-                            label = { Text("Search Indian Library") },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = SoftBlue,
-                                unfocusedBorderColor = Color(0x33FFFFFF),
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary
-                            )
-                        )
-                        IconButton(
-                            onClick = { onSearchLibrary(targetGender, librarySearchQuery) },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(ElectricViolet)
-                        ) {
-                            if (uiState.isSearchingLibrary) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Default.Search, contentDescription = "Search Voice Library", tint = Color.White)
-                            }
-                        }
-                    }
-
-                    if (uiState.voiceLibraryCandidates.isNotEmpty()) {
-                        Text(
-                            text = "Open-Source VEXYL-TTS Speakers:",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = SoftBlue
-                        )
-                        uiState.voiceLibraryCandidates.take(6).forEach { candidate ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(CharcoalElevated)
-                                    .clickable {
-                                        customVoiceIdDraft = candidate.voiceId
-                                        customVoiceNameDraft = candidate.name
-                                    }
-                                    .padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(candidate.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${candidate.accent} • ${candidate.tone}", style = MaterialTheme.typography.labelSmall, color = SoftBlue)
-                                }
-                                Text("Use", style = MaterialTheme.typography.labelLarge, color = ElectricViolet)
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = com.example.model.SaathiVoiceCatalog.extractVoiceId(customVoiceIdDraft).isNotBlank() && !uiState.isSavingBackendVoice,
-                    onClick = {
-                        val cleanId = com.example.model.SaathiVoiceCatalog.extractVoiceId(customVoiceIdDraft)
-                        onConfigureBackendVoice(targetGender, cleanId, customVoiceNameDraft)
-                        configuringGender = null
-                    }
-                ) {
-                    Text(if (uiState.isSavingBackendVoice) "Saving..." else "Save to Backend", color = SoftBlue)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { configuringGender = null }) {
-                    Text("Cancel", color = TextSecondary)
-                }
-            }
-        )
-    }
+    val ttsSnapshot = uiState.onDeviceTtsSnapshot
+    val activeLangAvailability = ttsSnapshot.forLanguage(preferences.preferredLanguage)
 
     SaathiCosmicBackground {
         Column(
@@ -270,7 +136,7 @@ fun VoiceSelectionScreen(
                 Column {
                     Text("Voice & Speech", style = MaterialTheme.typography.headlineMedium, color = TextPrimary)
                     Text(
-                        text = "Natural Indian Voices • ${uiState.activeTtsModel} • Consistent across te / hi / en",
+                        text = "Free On-Device Speech • ${uiState.activeTtsModel} • No API keys needed",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -338,7 +204,7 @@ fun VoiceSelectionScreen(
                                         )
                                     }
                                     Text(
-                                        text = "${voice.accent} Accent • ${voice.tone}",
+                                        text = "${voice.accent} • ${voice.tone}",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = SoftBlue
                                     )
@@ -358,7 +224,7 @@ fun VoiceSelectionScreen(
                                 OutlinedButton(
                                     onClick = { onPreviewVoice(voice.slot) },
                                     modifier = Modifier
-                                        .height(42.dp)
+                                        .height(44.dp)
                                         .testTag("preview_voice_${voice.gender.slotKey}")
                                 ) {
                                     if (isPreviewing) {
@@ -368,48 +234,42 @@ fun VoiceSelectionScreen(
                                             color = SoftBlue
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text("Previewing...", color = SoftBlue)
+                                        Text("Speaking... (Tap to Stop)", color = SoftBlue)
                                     } else {
-                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = SoftBlue, modifier = Modifier.size(18.dp))
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            tint = SoftBlue,
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Preview (${preferences.preferredLanguage.displayName})", color = TextPrimary)
+                                        Text(
+                                            "Preview (${preferences.preferredLanguage.displayName})",
+                                            color = TextPrimary
+                                        )
                                     }
-                                }
-
-                                TextButton(
-                                    onClick = {
-                                        customVoiceIdDraft = ""
-                                        customVoiceNameDraft = voice.name
-                                        configuringGender = voice.gender
-                                        if (preferences.voiceBackendUrl.isNotBlank()) {
-                                            onSearchLibrary(voice.gender, "")
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("configure_voice_${voice.gender.slotKey}")
-                                ) {
-                                    Icon(Icons.Default.Tune, contentDescription = null, tint = SoftBlue, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (voice.configured) "Change Voice" else "Set Voice",
-                                        color = SoftBlue
-                                    )
                                 }
                             }
 
-                            val statusText = when {
-                                voice.configured && voice.source == "backend_settings" ->
-                                    "Configured via backend speaker preference"
-                                voice.configured && voice.source == "vexyl-tts" ->
-                                    "Ready via Self-Hosted Open-Source VEXYL-TTS"
-                                voice.configured ->
-                                    "Configured securely on backend"
-                                else ->
-                                    "Resolved by backend once HTTPS URL & VEXYL-TTS are connected"
+                            val (statusText, statusColor) = when (voice.source) {
+                                "android_tts_offline" ->
+                                    "Offline ready on this device (works without Wi-Fi or mobile data)" to OnlineGreen
+                                "android_tts_online" ->
+                                    "Detected online voice — install offline voice data below for offline speech" to SoftBlue
+                                "android_tts_fallback" ->
+                                    "No separate ${voice.gender.displayName} voice installed — uses available device voice" to WarmAmber
+                                "android_tts_missing" ->
+                                    "Voice data missing or unsupported on this device's TTS engine" to CrimsonRose
+                                else -> if (voice.configured) {
+                                    "Ready on device" to OnlineGreen
+                                } else {
+                                    "Checking installed device voices..." to WarmAmber
+                                }
                             }
                             Text(
                                 text = statusText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (voice.configured) OnlineGreen else WarmAmber
+                                color = statusColor
                             )
                         }
                     }
@@ -423,6 +283,234 @@ fun VoiceSelectionScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = CrimsonRose
                 )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // On-Device Offline TTS Status, Installed Voices & Voice Data Installer Card
+            SaathiGlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("on_device_tts_card")
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "On-Device Speech & Offline Voice Data",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "${ttsSnapshot.engineLabel} • ${
+                                    when (ttsSnapshot.initState) {
+                                        TtsEngineInitState.READY -> "Engine Ready"
+                                        TtsEngineInitState.INITIALIZING -> "Initializing..."
+                                        TtsEngineInitState.ERROR -> "Engine Unavailable"
+                                        TtsEngineInitState.SHUTDOWN -> "Stopped"
+                                    }
+                                }",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ttsSnapshot.initState == TtsEngineInitState.READY) OnlineGreen else WarmAmber
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefreshVoices,
+                            modifier = Modifier.testTag("refresh_on_device_tts_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh installed Android TTS voices",
+                                tint = SoftBlue
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "${preferences.preferredLanguage.displayName}: ${activeLangAvailability.statusDetail}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = availabilityColor(activeLangAvailability.availability)
+                    )
+
+                    // Allow choosing a specific installed device voice when multiple are present
+                    if (activeLangAvailability.installedVoices.size > 1) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Installed ${preferences.preferredLanguage.displayName} Device Voices (${activeLangAvailability.installedVoices.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = SoftBlue
+                            )
+                            activeLangAvailability.installedVoices.take(6).forEach { devVoice ->
+                                val isChosen = preferences.selectedVoiceId.equals(devVoice.name, ignoreCase = true)
+                                val mappedGender = when (devVoice.detectedGender) {
+                                    DetectedVoiceGender.FEMALE -> VoiceGender.FEMALE
+                                    DetectedVoiceGender.MALE -> VoiceGender.MALE
+                                    DetectedVoiceGender.UNSPECIFIED -> preferences.selectedVoiceGender
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isChosen) CharcoalElevated else Color(0x16FFFFFF))
+                                        .border(
+                                            1.dp,
+                                            if (isChosen) SoftBlue else Color(0x1FFFFFFF),
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { onSelectVoice(devVoice.name, mappedGender) }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = devVoice.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${devVoice.localeTag} • ${if (devVoice.isOfflineReady) "Offline" else "Online"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (devVoice.isOfflineReady) OnlineGreen else WarmAmber
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onPreviewVoice(devVoice.name) },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = "Preview ${devVoice.displayName}",
+                                            tint = SoftBlue
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Test On-Device Speech directly (works offline without any backend URL)
+                    OutlinedButton(
+                        onClick = { onTestVoiceConnection(backendUrlDraft) },
+                        enabled = uiState.voiceTestState !is BackendHealthState.Checking,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("test_voice_connection_button")
+                    ) {
+                        if (uiState.voiceTestState is BackendHealthState.Checking) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = SoftBlue, strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Testing On-Device Speech...", color = SoftBlue)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = SoftBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Test On-Device Speech (${preferences.selectedVoiceGender.displayName} • ${preferences.preferredLanguage.isoCode.uppercase()})",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    when (val voiceTest = uiState.voiceTestState) {
+                        is BackendHealthState.Ready -> Text(voiceTest.message, style = MaterialTheme.typography.bodyMedium, color = OnlineGreen)
+                        is BackendHealthState.Failed -> Text(voiceTest.message, style = MaterialTheme.typography.bodyMedium, color = CrimsonRose)
+                        else -> {}
+                    }
+
+                    // Offline voice data install & Android TTS settings shortcuts
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { AndroidTextToSpeechManager.openInstallVoiceData(context) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("install_offline_voice_data_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Install Voice Data", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        OutlinedButton(
+                            onClick = { AndroidTextToSpeechManager.openSystemTtsSettings(context) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("open_tts_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = null,
+                                tint = SoftBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("TTS Settings", color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    Text(
+                        text = "How to enable offline speech:\n" +
+                            "1. Tap \"Install Voice Data\" (or open Android Settings → System → Languages → Text-to-speech output → Speech Services by Google → Install voice data).\n" +
+                            "2. Download the languages you want (Telugu, Hindi, Tamil, Malayalam, Kannada, Punjabi, Bengali, Marathi, Gujarati, English).\n" +
+                            "3. Return here and tap Refresh — SAATHI will then speak replies completely offline with Wi-Fi and mobile data turned off.\n" +
+                            "Note: Separate Female/Male voices and Bhojpuri support depend on what your phone's installed Android TTS engine provides.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+
+                    // Compact 11-language dynamic availability overview
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Detected Device Language Support (11 Languages)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TextPrimary
+                        )
+                        SaathiLanguage.entries.forEach { lang ->
+                            val info = ttsSnapshot.forLanguage(lang)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x14FFFFFF))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${lang.displayName} (${lang.isoCode})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = availabilityBadgeLabel(info.availability, info.hasFemaleVoice, info.hasMaleVoice),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = availabilityColor(info.availability),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -465,7 +553,7 @@ fun VoiceSelectionScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Auto-play voice replies", style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
-                            Text("Speak SAATHI replies via open-source VEXYL-TTS", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Text("Speak SAATHI replies free on-device via Android Text-to-Speech", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                         }
                         Switch(
                             checked = preferences.autoPlayVoice,
@@ -546,7 +634,7 @@ fun VoiceSelectionScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Secure SAATHI AI & Voice Backend Setup Card
+            // Secure SAATHI Gemini AI Backend Setup Card
             SaathiGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -556,10 +644,10 @@ fun VoiceSelectionScreen(
                             tint = if (preferences.voiceBackendUrl.isNotBlank()) OnlineGreen else SoftBlue
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("SAATHI Secure AI & Voice Backend", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                        Text("SAATHI Secure AI Backend", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                     }
                     Text(
-                        text = "Your Gemini API key and self-hosted VEXYL-TTS server URL stay strictly on the backend (backend/server.js) over HTTPS. Zero paid TTS API keys or secrets are embedded in this APK.",
+                        text = "Used for Gemini AI conversation (and optional cloud STT). Spoken replies run 100% free on-device via Android Text-to-Speech — chat text is never sent to ElevenLabs, VEXYL, or any third-party TTS service.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -570,7 +658,7 @@ fun VoiceSelectionScreen(
                             .fillMaxWidth()
                             .testTag("voice_backend_url_input"),
                         label = { Text("SAATHI Backend HTTPS URL") },
-                        placeholder = { Text("https://saathi-backend-xxxx.run.app") },
+                        placeholder = { Text("https://saathi-backend-xxxx.onrender.com") },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = ElectricViolet,
@@ -590,45 +678,12 @@ fun VoiceSelectionScreen(
                         if (uiState.healthState is BackendHealthState.Checking) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
                         } else {
-                            Text("Save & Test Connection", fontWeight = FontWeight.Bold)
+                            Text("Save & Test AI Backend", fontWeight = FontWeight.Bold)
                         }
                     }
                     when (val health = uiState.healthState) {
                         is BackendHealthState.Ready -> Text(health.message, style = MaterialTheme.typography.bodyMedium, color = OnlineGreen)
                         is BackendHealthState.Failed -> Text(health.message, style = MaterialTheme.typography.bodyMedium, color = CrimsonRose)
-                        else -> {}
-                    }
-
-                    OutlinedButton(
-                        onClick = { onTestVoiceConnection(backendUrlDraft) },
-                        enabled = uiState.voiceTestState !is BackendHealthState.Checking,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("test_voice_connection_button")
-                    ) {
-                        if (uiState.voiceTestState is BackendHealthState.Checking) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = SoftBlue, strokeWidth = 2.dp)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Testing Open-Source Voice...", color = SoftBlue)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.GraphicEq,
-                                contentDescription = null,
-                                tint = SoftBlue,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Test Voice Connection (${preferences.selectedVoiceGender.displayName} • ${preferences.preferredLanguage.isoCode.uppercase()})",
-                                color = TextPrimary,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                    when (val voiceTest = uiState.voiceTestState) {
-                        is BackendHealthState.Ready -> Text(voiceTest.message, style = MaterialTheme.typography.bodyMedium, color = OnlineGreen)
-                        is BackendHealthState.Failed -> Text(voiceTest.message, style = MaterialTheme.typography.bodyMedium, color = CrimsonRose)
                         else -> {}
                     }
                 }
@@ -643,7 +698,8 @@ fun VoiceSelectionScreen(
 fun LanguageSelectionScreen(
     selectedLanguage: SaathiLanguage,
     onSelectLanguage: (SaathiLanguage) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onDeviceTtsSnapshot: OnDeviceTtsSnapshot = OnDeviceTtsSnapshot()
 ) {
     SaathiCosmicBackground {
         Column(
@@ -663,7 +719,7 @@ fun LanguageSelectionScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column {
                     Text("Conversation Language", style = MaterialTheme.typography.headlineMedium, color = TextPrimary)
-                    Text("Pure, natural everyday speech", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+                    Text("11 languages • Live Android TTS device status", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                 }
             }
 
@@ -672,6 +728,7 @@ fun LanguageSelectionScreen(
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 SaathiLanguage.entries.forEach { lang ->
                     val selected = selectedLanguage == lang
+                    val ttsInfo = onDeviceTtsSnapshot.forLanguage(lang)
                     SaathiGlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -695,12 +752,23 @@ fun LanguageSelectionScreen(
                                 Text(
                                     text = "${lang.displayName}  •  ${lang.nativeName} (${lang.isoCode})",
                                     style = MaterialTheme.typography.titleLarge,
-                                    color = TextPrimary
+                                    color = TextPrimary,
+                                    modifier = Modifier.weight(1f)
                                 )
                                 if (selected) {
                                     Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = SoftBlue)
                                 }
                             }
+                            Text(
+                                text = availabilityBadgeLabel(
+                                    ttsInfo.availability,
+                                    ttsInfo.hasFemaleVoice,
+                                    ttsInfo.hasMaleVoice
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = availabilityColor(ttsInfo.availability),
+                                fontWeight = FontWeight.SemiBold
+                            )
                             Text(
                                 text = "You: \"${lang.sampleUserPrompt}\"",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -717,4 +785,29 @@ fun LanguageSelectionScreen(
             }
         }
     }
+}
+
+private fun availabilityBadgeLabel(
+    availability: TtsLanguageAvailability,
+    hasFemale: Boolean,
+    hasMale: Boolean
+): String = when (availability) {
+    TtsLanguageAvailability.AVAILABLE_OFFLINE -> when {
+        hasFemale && hasMale -> "Offline Ready (F / M)"
+        hasFemale -> "Offline Ready (Female)"
+        hasMale -> "Offline Ready (Male)"
+        else -> "Offline Ready"
+    }
+    TtsLanguageAvailability.AVAILABLE_ONLINE_ONLY -> "Online Only (Install Offline)"
+    TtsLanguageAvailability.MISSING_DATA -> "Install Voice Data"
+    TtsLanguageAvailability.NOT_SUPPORTED -> "Not Supported on Engine"
+    TtsLanguageAvailability.ENGINE_UNAVAILABLE -> "Checking TTS Engine..."
+}
+
+private fun availabilityColor(availability: TtsLanguageAvailability): Color = when (availability) {
+    TtsLanguageAvailability.AVAILABLE_OFFLINE -> OnlineGreen
+    TtsLanguageAvailability.AVAILABLE_ONLINE_ONLY -> SoftBlue
+    TtsLanguageAvailability.MISSING_DATA -> WarmAmber
+    TtsLanguageAvailability.NOT_SUPPORTED -> CrimsonRose
+    TtsLanguageAvailability.ENGINE_UNAVAILABLE -> TextSecondary
 }

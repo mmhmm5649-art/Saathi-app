@@ -701,7 +701,7 @@ fun VoiceCompanionScreen(
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                SaathiLanguage.entries.forEach { lang ->
+                SaathiLanguage.quickSwitchLanguages(preferences.preferredLanguage).forEach { lang ->
                     val selected = preferences.preferredLanguage == lang
                     Box(
                         modifier = Modifier

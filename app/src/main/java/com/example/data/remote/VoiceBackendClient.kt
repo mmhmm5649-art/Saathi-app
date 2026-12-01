@@ -127,11 +127,18 @@ class VoiceBackendClient(
         }
     }
 
-    suspend fun checkHealth(baseUrl: String): VoiceBackendResult<String> = withContext(Dispatchers.IO) {
+    suspend fun checkHealth(
+        baseUrl: String,
+        requireRemoteTts: Boolean = true
+    ): VoiceBackendResult<String> = withContext(Dispatchers.IO) {
         val trimmed = baseUrl.trim().trimEnd('/')
         if (trimmed.isBlank()) {
             return@withContext VoiceBackendResult.NotConfigured(
-                "Enter your deployed SAATHI Backend HTTPS URL to enable Gemini AI and open-source VEXYL-TTS speech."
+                if (requireRemoteTts) {
+                    "Enter your deployed SAATHI Backend HTTPS URL to enable Gemini AI and open-source VEXYL-TTS speech."
+                } else {
+                    "Enter your deployed SAATHI Backend HTTPS URL for Gemini AI chat (speech runs free on-device via Android TTS)."
+                }
             )
         }
         val cleanUrl = validateBackendUrl(trimmed)
@@ -173,6 +180,12 @@ class VoiceBackendClient(
                     val sttModel = json?.optString("sttModel", "device-android-speech")
                         ?.ifBlank { "device-android-speech" } ?: "device-android-speech"
                     when {
+                        !requireRemoteTts && !geminiConfigured ->
+                            VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY is missing on the server.")
+                        !requireRemoteTts ->
+                            VoiceBackendResult.Success(
+                                "Connected • Gemini AI Ready (Speech runs free on-device via Android TTS)"
+                            )
                         !geminiConfigured && !ttsConfigured ->
                             VoiceBackendResult.Error("Backend reachable, but GEMINI_API_KEY and VEXYL_TTS_URL are missing on the server.")
                         !geminiConfigured ->

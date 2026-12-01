@@ -24,18 +24,22 @@ import com.example.model.VoiceGender
 import com.example.model.VoiceLibraryCandidate
 import com.example.model.VoiceSessionState
 import com.example.voice.AndroidSpeechRecognizerManager
+import com.example.voice.AndroidTextToSpeechManager
 import com.example.voice.AudioRecorderManager
+import com.example.voice.LanguageVoiceAvailability
+import com.example.voice.OnDeviceTtsSnapshot
+import com.example.voice.TtsLanguageAvailability
+import com.example.voice.TtsPlaybackState
 import com.example.voice.VoiceAudioPlayer
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -72,8 +76,10 @@ data class CompanionUiState(
     val historySearchQuery: String = "",
     val previewingVoiceId: String? = null,
     val availableVoices: List<ElevenLabsVoiceOption> = SaathiVoiceCatalog.voices,
-    val activeTtsModel: String = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
+    val activeTtsModel: String = "Android On-Device TTS",
     val activeSttModel: String = "device-android-speech",
+    val onDeviceTtsSnapshot: OnDeviceTtsSnapshot = OnDeviceTtsSnapshot(),
+    val ttsPlaybackState: TtsPlaybackState = TtsPlaybackState.IDLE,
     val voiceLibraryCandidates: List<VoiceLibraryCandidate> = emptyList(),
     val isSearchingLibrary: Boolean = false,
     val isSavingBackendVoice: Boolean = false,
@@ -99,6 +105,7 @@ class SaathiViewModel(
     private val speechRecognizer: AndroidSpeechRecognizerManager,
     private val audioRecorder: AudioRecorderManager,
     private val audioPlayer: VoiceAudioPlayer,
+    private val onDeviceTts: AndroidTextToSpeechManager,
     val latencyRecorder: SaathiLatencyRecorder = SaathiLatencyRecorder()
 ) : ViewModel() {
 
@@ -186,28 +193,103 @@ class SaathiViewModel(
     private var lastSubmittedTextAtMs: Long = 0L
 
     init {
-        observeBackendVoices()
+        observeOnDeviceTts()
     }
 
-    private fun observeBackendVoices() {
+    private fun observeOnDeviceTts() {
         viewModelScope.launch {
-            prefsRepo.preferencesFlow
-                .map { it.voiceBackendUrl }
-                .distinctUntilChanged()
-                .collect { url ->
-                    if (url.isNotBlank()) {
-                        refreshBackendVoices(url)
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                availableVoices = SaathiVoiceCatalog.voices,
-                                activeTtsModel = SaathiVoiceCatalog.DEFAULT_TTS_MODEL,
-                                activeSttModel = "device-android-speech"
-                            )
-                        }
-                    }
+            combine(
+                onDeviceTts.snapshot,
+                onDeviceTts.playbackState,
+                prefsRepo.preferencesFlow.map { it.preferredLanguage }.distinctUntilChanged()
+            ) { snapshot, playbackState, language ->
+                Triple(snapshot, playbackState, language)
+            }.collect { (snapshot, playbackState, language) ->
+                val langInfo = snapshot.forLanguage(language)
+                val dynamicVoices = buildOnDeviceVoiceOptions(snapshot, langInfo)
+                _uiState.update {
+                    it.copy(
+                        onDeviceTtsSnapshot = snapshot,
+                        ttsPlaybackState = playbackState,
+                        availableVoices = dynamicVoices,
+                        activeTtsModel = snapshot.engineLabel,
+                        activeSttModel = "device-android-speech"
+                    )
                 }
+            }
         }
+    }
+
+    private fun buildOnDeviceVoiceOptions(
+        snapshot: OnDeviceTtsSnapshot,
+        langInfo: LanguageVoiceAvailability
+    ): List<ElevenLabsVoiceOption> {
+        val langLabel = langInfo.language.displayName
+
+        fun buildSlotOption(gender: VoiceGender): ElevenLabsVoiceOption {
+            val defaultOption = SaathiVoiceCatalog.defaultForGender(gender)
+            val matchedVoice = if (gender == VoiceGender.FEMALE) langInfo.bestFemaleVoice else langInfo.bestMaleVoice
+            val fallbackVoice = langInfo.bestDefaultVoice
+            return when {
+                matchedVoice != null -> defaultOption.copy(
+                    name = matchedVoice.displayName,
+                    accent = if (matchedVoice.isOfflineReady) "Offline On-Device" else "On-Device (Online)",
+                    tone = "$langLabel • ${snapshot.engineLabel}",
+                    description = if (matchedVoice.isOfflineReady) {
+                        "Installed ${gender.displayName.lowercase()} voice (${matchedVoice.localeTag}). Works completely offline with no API key."
+                    } else {
+                        "Detected ${gender.displayName.lowercase()} voice (${matchedVoice.localeTag}). Install offline voice data in Settings for offline playback."
+                    },
+                    modelId = snapshot.engineLabel,
+                    configuredVoiceId = matchedVoice.name,
+                    configured = true,
+                    source = if (matchedVoice.isOfflineReady) "android_tts_offline" else "android_tts_online"
+                )
+                langInfo.isSpeakableNow && fallbackVoice != null -> defaultOption.copy(
+                    name = "${defaultOption.name} (Device Default)",
+                    accent = if (fallbackVoice.isOfflineReady) "Offline Fallback" else "Online Fallback",
+                    tone = "No separate ${gender.displayName} voice on device",
+                    description = "This device's TTS engine has no separate ${gender.displayName.lowercase()} $langLabel voice; SAATHI will use ${fallbackVoice.displayName}.",
+                    modelId = snapshot.engineLabel,
+                    configuredVoiceId = "",
+                    configured = true,
+                    source = "android_tts_fallback"
+                )
+                langInfo.isSpeakableNow -> defaultOption.copy(
+                    name = "System $langLabel Voice",
+                    accent = "On-Device Android TTS",
+                    tone = "Device engine default",
+                    description = "Ready using the device's default $langLabel Text-to-Speech voice.",
+                    modelId = snapshot.engineLabel,
+                    configuredVoiceId = "",
+                    configured = true,
+                    source = "android_tts_offline"
+                )
+                else -> defaultOption.copy(
+                    name = "${gender.displayName} ($langLabel Unavailable)",
+                    accent = when (langInfo.availability) {
+                        TtsLanguageAvailability.MISSING_DATA -> "Voice Data Missing"
+                        TtsLanguageAvailability.NOT_SUPPORTED -> "Not Supported on Engine"
+                        else -> "Checking Engine"
+                    },
+                    tone = snapshot.engineLabel,
+                    description = langInfo.statusDetail,
+                    modelId = snapshot.engineLabel,
+                    configuredVoiceId = "",
+                    configured = false,
+                    source = "android_tts_missing"
+                )
+            }
+        }
+
+        return listOf(
+            buildSlotOption(VoiceGender.FEMALE),
+            buildSlotOption(VoiceGender.MALE)
+        )
+    }
+
+    fun refreshOnDeviceTts() {
+        onDeviceTts.refreshAvailability()
     }
 
     fun onAppBackgrounded() {
@@ -229,6 +311,7 @@ class SaathiViewModel(
         voiceBackendClient.cancelActiveSttRequest()
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
         speechRecognizer.onAppBackgrounded()
         audioRecorder.stopAndDiscard()
         _uiState.update { state ->
@@ -254,6 +337,7 @@ class SaathiViewModel(
     fun onAppForegrounded() {
         isAppInForeground = true
         speechRecognizer.onAppForegrounded()
+        onDeviceTts.refreshAvailability()
     }
 
     /**
@@ -368,7 +452,7 @@ class SaathiViewModel(
             }
 
             if (prefs.autoPlayVoice && !_uiState.value.isMuted) {
-                speakWithElevenLabs(
+                speakOnDevice(
                     text = greetingText,
                     prefs = prefs,
                     isGreeting = true,
@@ -467,6 +551,7 @@ class SaathiViewModel(
         voiceBackendClient.cancelActiveSttRequest()
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
         speechRecognizer.cancel()
         audioRecorder.stopAndDiscard()
         _uiState.update {
@@ -501,6 +586,7 @@ class SaathiViewModel(
         voiceBackendClient.cancelActiveSttRequest()
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
         speechRecognizer.cancel()
         audioRecorder.stopAndDiscard()
         _uiState.update { state ->
@@ -820,6 +906,7 @@ class SaathiViewModel(
         activeAiJob?.cancel()
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
 
         // Update UI state immediately before launching coroutine so typing/thinking feedback is zero-latency
         _uiState.update { state ->
@@ -888,19 +975,8 @@ class SaathiViewModel(
             var geminiStartAtNs = historyPreparedAtNs
             var geminiFirstTokenAtNs = 0L
             var geminiCompleteAtNs = 0L
-            var backendReqStartAtNs = 0L
-            var backendReqFinishAtNs = 0L
-            var ttsFirstAudioAtNs = 0L
 
             var finalReply = ""
-            var chunkEmissionCount = 0
-            var prefetchedFirstSentence: String? = null
-            var prefetchedFirstSentenceJob: Deferred<VoiceBackendResult<TtsAudioSource>>? = null
-
-            val shouldSpeakReply = isVoiceMode && prefs.autoPlayVoice && !_uiState.value.isMuted
-            val activeVoiceOption = if (shouldSpeakReply) {
-                resolveActiveVoiceOption(prefs.selectedVoiceGender, prefs.selectedVoiceId)
-            } else null
 
             try {
                 aiRepo.streamCompanionReply(
@@ -918,41 +994,11 @@ class SaathiViewModel(
                     onFirstToken = { ts -> geminiFirstTokenAtNs = ts },
                     onCompleted = { ts -> geminiCompleteAtNs = ts }
                 ).collect { partialReply ->
-                    chunkEmissionCount++
                     finalReply = partialReply
                     _uiState.update { state ->
                         if (state.activeConversationId == convId) {
                             state.copy(streamingReply = partialReply)
                         } else state
-                    }
-
-                    // Incremental sentence-level TTS prefetching when Gemini streams a multi-sentence voice reply across multiple chunks
-                    if (shouldSpeakReply &&
-                        prefetchedFirstSentenceJob == null &&
-                        chunkEmissionCount >= 2 &&
-                        activeVoiceOption != null &&
-                        prefs.voiceBackendUrl.isNotBlank()
-                    ) {
-                        val split = extractIncrementalLeadSentence(partialReply)
-                        if (split != null) {
-                            val leadSentence = split.first
-                            prefetchedFirstSentence = leadSentence
-                            prefetchedFirstSentenceJob = async {
-                                voiceBackendClient.openTtsAudioSource(
-                                    baseUrl = prefs.voiceBackendUrl,
-                                    text = leadSentence,
-                                    voiceSlot = activeVoiceOption.slot,
-                                    voiceId = activeVoiceOption.configuredVoiceId,
-                                    modelId = activeVoiceOption.modelId.ifBlank { _uiState.value.activeTtsModel },
-                                    language = prefs.preferredLanguage,
-                                    speed = prefs.speechSpeed,
-                                    isPreview = false,
-                                    onBackendRequestStart = { ts -> if (backendReqStartAtNs == 0L) backendReqStartAtNs = ts },
-                                    onBackendResponseHeaders = { ts -> if (backendReqFinishAtNs == 0L) backendReqFinishAtNs = ts },
-                                    onFirstAudioChunk = { ts -> if (ttsFirstAudioAtNs == 0L) ttsFirstAudioAtNs = ts }
-                                )
-                            }
-                        }
                     }
                 }
 
@@ -1028,17 +1074,12 @@ class SaathiViewModel(
                 }
 
                 if (isVoiceMode && isStillActiveConv && prefs.autoPlayVoice && !_uiState.value.isMuted) {
-                    speakWithElevenLabs(
+                    speakOnDevice(
                         text = finalReply,
                         prefs = prefs,
                         isGreeting = false,
                         startListeningAfter = true,
-                        prefetchedLeadSentence = prefetchedFirstSentence,
-                        prefetchedLeadSourceDeferred = prefetchedFirstSentenceJob,
-                        onTtsStageTimestamps = { reqStartNs, reqFinishNs, firstAudioNs, playbackStartNs, segCount ->
-                            val effReqStart = if (backendReqStartAtNs > 0L) backendReqStartAtNs else reqStartNs
-                            val effReqFinish = if (backendReqFinishAtNs > 0L) backendReqFinishAtNs else reqFinishNs
-                            val effFirstAudio = if (ttsFirstAudioAtNs > 0L) ttsFirstAudioAtNs else firstAudioNs
+                        onTtsStageTimestamps = { ttsStartNs, playbackStartNs ->
                             val metrics = TurnLatencyMetrics(
                                 turnId = turnId,
                                 isVoiceMode = true,
@@ -1050,11 +1091,11 @@ class SaathiViewModel(
                                 geminiFirstTokenAtNs = geminiFirstTokenAtNs,
                                 geminiCompleteAtNs = geminiCompleteAtNs,
                                 sttLatencyMs = capturedSttMs,
-                                backendRequestStartAtNs = effReqStart,
-                                backendRequestFinishAtNs = effReqFinish,
-                                ttsFirstAudioAtNs = effFirstAudio,
+                                backendRequestStartAtNs = ttsStartNs,
+                                backendRequestFinishAtNs = ttsStartNs,
+                                ttsFirstAudioAtNs = playbackStartNs,
                                 audioPlaybackStartAtNs = playbackStartNs,
-                                segmentCount = segCount,
+                                segmentCount = 1,
                                 succeeded = true
                             )
                             latencyRecorder.recordTurn(metrics)
@@ -1062,7 +1103,6 @@ class SaathiViewModel(
                         }
                     )
                 } else if (isVoiceMode && isStillActiveConv) {
-                    prefetchedFirstSentenceJob?.cancel()
                     val nowNs = latencyRecorder.nowNs()
                     val metrics = TurnLatencyMetrics(
                         turnId = turnId,
@@ -1087,7 +1127,6 @@ class SaathiViewModel(
                     }
                 }
             } catch (e: CancellationException) {
-                prefetchedFirstSentenceJob?.cancel()
                 _uiState.update { state ->
                     state.copy(
                         isTextThinking = false,
@@ -1099,7 +1138,6 @@ class SaathiViewModel(
                 }
                 throw e
             } catch (e: Exception) {
-                prefetchedFirstSentenceJob?.cancel()
                 Log.e(TAG, "Companion reply error", e)
                 val failNs = latencyRecorder.nowNs()
                 val failedMetrics = TurnLatencyMetrics(
@@ -1207,30 +1245,22 @@ class SaathiViewModel(
         }
     }
 
-    private suspend fun speakWithElevenLabs(
+    private suspend fun speakOnDevice(
         text: String,
         prefs: UserPreferencesState,
         isGreeting: Boolean = false,
         startListeningAfter: Boolean = true,
-        prefetchedLeadSentence: String? = null,
-        prefetchedLeadSourceDeferred: Deferred<VoiceBackendResult<TtsAudioSource>>? = null,
         onTtsStageTimestamps: (
-            reqStartNs: Long,
-            reqFinishNs: Long,
-            firstAudioNs: Long,
-            playbackStartNs: Long,
-            segmentCount: Int
-        ) -> Unit = { _, _, _, _, _ -> }
+            ttsStartNs: Long,
+            playbackStartNs: Long
+        ) -> Unit = { _, _ -> }
     ) {
         activePreviewJob?.cancel()
         activePreviewJob = null
         val ttsToken = ++ttsTurnToken
-        ensureBackendVoicesLoadedIfNeeded(prefs.voiceBackendUrl, prefs.selectedVoiceId)
         val latestPrefs = preferences.value
-        val voice = resolveActiveVoiceOption(latestPrefs.selectedVoiceGender, latestPrefs.selectedVoiceId)
 
         if (!isAppInForeground || isSessionEndedByUser || _uiState.value.isMuted) {
-            prefetchedLeadSourceDeferred?.cancel()
             _uiState.update {
                 it.copy(
                     voiceSessionState = if (isSessionEndedByUser) VoiceSessionState.ENDED else VoiceSessionState.IDLE,
@@ -1241,194 +1271,76 @@ class SaathiViewModel(
         }
 
         val activeSpeakingState = if (isGreeting) VoiceSessionState.GREETING else VoiceSessionState.SPEAKING
-        _uiState.update { it.copy(voiceSessionState = activeSpeakingState, previewingVoiceId = null) }
-        startSpeakingPulse()
-
-        var reqStartNs = 0L
-        var reqFinishNs = 0L
-        var firstAudioNs = 0L
-
-        val remainingTail = if (
-            !prefetchedLeadSentence.isNullOrBlank() &&
-            prefetchedLeadSourceDeferred != null &&
-            text.trim().startsWith(prefetchedLeadSentence.trim())
-        ) {
-            text.trim().removePrefix(prefetchedLeadSentence.trim()).trim()
-        } else {
-            ""
-        }
-
-        val useIncrementalTwoSegmentPlayback = remainingTail.length >= 16 && prefetchedLeadSourceDeferred != null
-        val firstSegmentResult = if (useIncrementalTwoSegmentPlayback) {
-            prefetchedLeadSourceDeferred!!.await()
-        } else {
-            prefetchedLeadSourceDeferred?.cancel()
-            voiceBackendClient.openTtsAudioSource(
-                baseUrl = latestPrefs.voiceBackendUrl,
-                text = text,
-                voiceSlot = voice.slot,
-                voiceId = voice.configuredVoiceId,
-                modelId = voice.modelId.ifBlank { _uiState.value.activeTtsModel },
-                language = latestPrefs.preferredLanguage,
-                speed = latestPrefs.speechSpeed,
-                isPreview = false,
-                onBackendRequestStart = { ts -> reqStartNs = ts },
-                onBackendResponseHeaders = { ts -> reqFinishNs = ts },
-                onFirstAudioChunk = { ts -> firstAudioNs = ts }
+        _uiState.update {
+            it.copy(
+                voiceSessionState = activeSpeakingState,
+                previewingVoiceId = null,
+                voiceBackendNotice = null
             )
         }
+        startSpeakingPulse()
 
-        // Start prefetching Segment 2 while Segment 1 begins playing
-        val secondSegmentDeferred: Deferred<VoiceBackendResult<TtsAudioSource>>? =
-            if (useIncrementalTwoSegmentPlayback && firstSegmentResult is VoiceBackendResult.Success) {
-                viewModelScope.async {
-                    voiceBackendClient.openTtsAudioSource(
-                        baseUrl = latestPrefs.voiceBackendUrl,
-                        text = remainingTail,
-                        voiceSlot = voice.slot,
-                        voiceId = voice.configuredVoiceId,
-                        modelId = voice.modelId.ifBlank { _uiState.value.activeTtsModel },
-                        language = latestPrefs.preferredLanguage,
-                        speed = latestPrefs.speechSpeed,
-                        isPreview = false
-                    )
-                }
-            } else null
+        val ttsStartNs = latencyRecorder.nowNs()
+        val stageTimestampsReported = java.util.concurrent.atomic.AtomicBoolean(false)
 
-        when (firstSegmentResult) {
-            is VoiceBackendResult.Success -> {
-                if (ttsToken != ttsTurnToken || !isAppInForeground || isSessionEndedByUser || _uiState.value.isMuted) {
-                    secondSegmentDeferred?.cancel()
-                    (firstSegmentResult.data as? TtsAudioSource.ProgressiveStream)?.closeQuietly()
-                    speakingPulseJob?.cancel()
+        val finishPlaybackAndTransition = {
+            if (ttsToken == ttsTurnToken && !isSessionEndedByUser) {
+                speakingPulseJob?.cancel()
+                val shouldAutoListen = isAppInForeground &&
+                    !isSessionEndedByUser &&
+                    startListeningAfter &&
+                    (preferences.value.autoTurnTaking || (isGreeting && preferences.value.autoStartConversation)) &&
+                    !_uiState.value.isMuted &&
+                    audioRecorder.hasRecordPermission()
+
+                if (shouldAutoListen) {
+                    startVoiceListening()
+                } else {
                     _uiState.update {
                         it.copy(
-                            voiceSessionState = if (isSessionEndedByUser) VoiceSessionState.ENDED else VoiceSessionState.IDLE,
+                            voiceSessionState = VoiceSessionState.IDLE,
                             audioAmplitude = 0.08f
                         )
                     }
-                    return
                 }
-
-                val finishPlaybackAndTransition = {
-                    if (ttsToken == ttsTurnToken && !isSessionEndedByUser) {
-                        speakingPulseJob?.cancel()
-                        val shouldAutoListen = isAppInForeground &&
-                            !isSessionEndedByUser &&
-                            startListeningAfter &&
-                            (preferences.value.autoTurnTaking || (isGreeting && preferences.value.autoStartConversation)) &&
-                            !_uiState.value.isMuted &&
-                            audioRecorder.hasRecordPermission()
-
-                        if (shouldAutoListen) {
-                            startVoiceListening()
-                        } else {
-                            _uiState.update {
-                                it.copy(
-                                    voiceSessionState = VoiceSessionState.IDLE,
-                                    audioAmplitude = 0.08f
-                                )
-                            }
-                        }
-                    }
-                }
-
-                val stageTimestampsReported = java.util.concurrent.atomic.AtomicBoolean(false)
-                audioPlayer.playAudioSource(
-                    source = firstSegmentResult.data,
-                    speed = latestPrefs.speechSpeed,
-                    volume = latestPrefs.speechVolume,
-                    onFirstAudioReady = {
-                        if (stageTimestampsReported.compareAndSet(false, true)) {
-                            val playStartNs = latencyRecorder.nowNs()
-                            onTtsStageTimestamps(
-                                reqStartNs,
-                                reqFinishNs,
-                                firstAudioNs,
-                                playStartNs,
-                                if (secondSegmentDeferred != null) 2 else 1
-                            )
-                        }
-                    },
-                    onCompletion = {
-                        if (ttsToken != ttsTurnToken || isSessionEndedByUser) return@playAudioSource
-                        if (secondSegmentDeferred == null) {
-                            finishPlaybackAndTransition()
-                        } else {
-                            viewModelScope.launch {
-                                val secondRes = secondSegmentDeferred.await()
-                                if (ttsToken != ttsTurnToken || !isAppInForeground || isSessionEndedByUser || _uiState.value.isMuted) {
-                                    (secondRes as? VoiceBackendResult.Success)?.let {
-                                        (it.data as? TtsAudioSource.ProgressiveStream)?.closeQuietly()
-                                    }
-                                    return@launch
-                                }
-                                if (secondRes is VoiceBackendResult.Success) {
-                                    audioPlayer.playAudioSource(
-                                        source = secondRes.data,
-                                        speed = latestPrefs.speechSpeed,
-                                        volume = latestPrefs.speechVolume,
-                                        onCompletion = { finishPlaybackAndTransition() },
-                                        onInterrupted = {
-                                            if (ttsToken == ttsTurnToken) {
-                                                speakingPulseJob?.cancel()
-                                                _uiState.update {
-                                                    it.copy(
-                                                        voiceSessionState = VoiceSessionState.INTERRUPTED,
-                                                        audioAmplitude = 0.08f
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onError = { err ->
-                                            if (ttsToken == ttsTurnToken) {
-                                                speakingPulseJob?.cancel()
-                                                _uiState.update {
-                                                    it.copy(
-                                                        voiceSessionState = VoiceSessionState.ERROR,
-                                                        audioAmplitude = 0.08f,
-                                                        errorMessage = err
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    )
-                                } else {
-                                    finishPlaybackAndTransition()
-                                }
-                            }
-                        }
-                    },
-                    onInterrupted = {
-                        secondSegmentDeferred?.cancel()
-                        if (ttsToken != ttsTurnToken) return@playAudioSource
-                        speakingPulseJob?.cancel()
-                        _uiState.update {
-                            it.copy(
-                                voiceSessionState = VoiceSessionState.INTERRUPTED,
-                                audioAmplitude = 0.08f
-                            )
-                        }
-                    },
-                    onError = { err ->
-                        secondSegmentDeferred?.cancel()
-                        if (ttsToken != ttsTurnToken) return@playAudioSource
-                        speakingPulseJob?.cancel()
-                        _uiState.update {
-                            it.copy(
-                                voiceSessionState = VoiceSessionState.ERROR,
-                                audioAmplitude = 0.08f,
-                                errorMessage = err
-                            )
-                        }
-                    }
-                )
             }
-            is VoiceBackendResult.NotConfigured -> {
-                if (ttsToken != ttsTurnToken) return
+        }
+
+        onDeviceTts.speak(
+            rawText = text,
+            language = latestPrefs.preferredLanguage,
+            voiceGender = latestPrefs.selectedVoiceGender,
+            preferredVoiceName = latestPrefs.selectedVoiceId,
+            speed = latestPrefs.speechSpeed,
+            volume = latestPrefs.speechVolume,
+            onSpeechStarted = {
+                if (ttsToken == ttsTurnToken && stageTimestampsReported.compareAndSet(false, true)) {
+                    onTtsStageTimestamps(ttsStartNs, latencyRecorder.nowNs())
+                }
+            },
+            onCompletion = {
+                if (ttsToken != ttsTurnToken || isSessionEndedByUser) return@speak
+                if (stageTimestampsReported.compareAndSet(false, true)) {
+                    onTtsStageTimestamps(ttsStartNs, latencyRecorder.nowNs())
+                }
+                finishPlaybackAndTransition()
+            },
+            onInterrupted = {
+                if (ttsToken != ttsTurnToken) return@speak
                 speakingPulseJob?.cancel()
-                val nowNs = latencyRecorder.nowNs()
-                onTtsStageTimestamps(reqStartNs, reqFinishNs, firstAudioNs, nowNs, 1)
+                _uiState.update {
+                    it.copy(
+                        voiceSessionState = VoiceSessionState.INTERRUPTED,
+                        audioAmplitude = 0.08f
+                    )
+                }
+            },
+            onError = { err ->
+                if (ttsToken != ttsTurnToken) return@speak
+                speakingPulseJob?.cancel()
+                if (stageTimestampsReported.compareAndSet(false, true)) {
+                    onTtsStageTimestamps(ttsStartNs, latencyRecorder.nowNs())
+                }
                 val shouldListenAnyway = isGreeting &&
                     startListeningAfter &&
                     isAppInForeground &&
@@ -1437,29 +1349,18 @@ class SaathiViewModel(
                     audioRecorder.hasRecordPermission()
                 if (shouldListenAnyway) {
                     startVoiceListening()
-                    _uiState.update { it.copy(voiceBackendNotice = firstSegmentResult.message) }
+                    _uiState.update { it.copy(voiceBackendNotice = err) }
                 } else {
                     _uiState.update {
                         it.copy(
-                            voiceSessionState = VoiceSessionState.IDLE,
+                            voiceSessionState = VoiceSessionState.ERROR,
                             audioAmplitude = 0.08f,
-                            voiceBackendNotice = firstSegmentResult.message
+                            errorMessage = err
                         )
                     }
                 }
             }
-            is VoiceBackendResult.Error -> {
-                if (ttsToken != ttsTurnToken) return
-                speakingPulseJob?.cancel()
-                _uiState.update {
-                    it.copy(
-                        voiceSessionState = VoiceSessionState.ERROR,
-                        audioAmplitude = 0.08f,
-                        errorMessage = firstSegmentResult.message
-                    )
-                }
-            }
-        }
+        )
     }
 
     private fun startSpeakingPulse() {
@@ -1477,13 +1378,36 @@ class SaathiViewModel(
 
     fun previewVoice(voiceSlotOrId: String) {
         val prefs = preferences.value
-        val voice = _uiState.value.availableVoices.firstOrNull {
-            it.slot.equals(voiceSlotOrId, ignoreCase = true) ||
-                it.id.equals(voiceSlotOrId, ignoreCase = true)
-        } ?: SaathiVoiceCatalog.findById(voiceSlotOrId)
+        val trimmed = voiceSlotOrId.trim()
+        val targetGender = when {
+            trimmed.equals(SaathiVoiceCatalog.SLOT_FEMALE, ignoreCase = true) -> VoiceGender.FEMALE
+            trimmed.equals(SaathiVoiceCatalog.SLOT_MALE, ignoreCase = true) -> VoiceGender.MALE
+            else -> {
+                val langVoices = onDeviceTts.snapshot.value.forLanguage(prefs.preferredLanguage).installedVoices
+                val found = langVoices.firstOrNull { it.name.equals(trimmed, ignoreCase = true) }
+                when (found?.detectedGender) {
+                    com.example.voice.DetectedVoiceGender.FEMALE -> VoiceGender.FEMALE
+                    com.example.voice.DetectedVoiceGender.MALE -> VoiceGender.MALE
+                    else -> prefs.selectedVoiceGender
+                }
+            }
+        }
+        val previewKey = when {
+            trimmed.equals(SaathiVoiceCatalog.SLOT_FEMALE, ignoreCase = true) -> SaathiVoiceCatalog.SLOT_FEMALE
+            trimmed.equals(SaathiVoiceCatalog.SLOT_MALE, ignoreCase = true) -> SaathiVoiceCatalog.SLOT_MALE
+            else -> trimmed
+        }
+        val preferredDeviceVoice = if (
+            trimmed.equals(SaathiVoiceCatalog.SLOT_FEMALE, ignoreCase = true) ||
+            trimmed.equals(SaathiVoiceCatalog.SLOT_MALE, ignoreCase = true)
+        ) {
+            ""
+        } else {
+            trimmed
+        }
 
-        val alreadyPreviewingSameVoice = _uiState.value.previewingVoiceId == voice.slot &&
-            (activePreviewJob?.isActive == true || audioPlayer.isPlaying())
+        val alreadyPreviewingSameVoice = _uiState.value.previewingVoiceId == previewKey &&
+            (activePreviewJob?.isActive == true || onDeviceTts.isSpeaking())
         if (alreadyPreviewingSameVoice) {
             stopVoicePreview()
             return
@@ -1493,94 +1417,44 @@ class SaathiViewModel(
         activePreviewJob?.cancel()
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
         _uiState.update {
             it.copy(
-                previewingVoiceId = voice.slot,
+                previewingVoiceId = previewKey,
                 errorMessage = null,
                 voiceBackendNotice = null
             )
         }
 
         activePreviewJob = viewModelScope.launch {
-            var resolvedVoice = voice
-            if (resolvedVoice.configuredVoiceId.isBlank()) {
-                val prefId = SaathiVoiceCatalog.extractVoiceId(prefs.selectedVoiceId)
-                val matchesSelectedGender = prefs.selectedVoiceGender.slotKey.equals(resolvedVoice.slot, ignoreCase = true)
-                if (matchesSelectedGender &&
-                    prefId.isNotBlank() &&
-                    prefId != SaathiVoiceCatalog.SLOT_FEMALE &&
-                    prefId != SaathiVoiceCatalog.SLOT_MALE
-                ) {
-                    resolvedVoice = resolvedVoice.copy(id = prefId, configuredVoiceId = prefId, configured = true)
-                } else {
-                    ensureBackendVoicesLoadedIfNeeded(prefs.voiceBackendUrl)
-                    resolvedVoice = _uiState.value.availableVoices.firstOrNull {
-                        it.slot.equals(voiceSlotOrId, ignoreCase = true) ||
-                            it.id.equals(voiceSlotOrId, ignoreCase = true)
-                    } ?: resolvedVoice
-                }
-            }
-            val sampleText = prefs.preferredLanguage.sampleReply
-            when (
-                val res = voiceBackendClient.openTtsAudioSource(
-                    baseUrl = prefs.voiceBackendUrl,
-                    text = sampleText,
-                    voiceSlot = resolvedVoice.slot,
-                    voiceId = resolvedVoice.configuredVoiceId,
-                    modelId = resolvedVoice.modelId.ifBlank { _uiState.value.activeTtsModel },
-                    language = prefs.preferredLanguage,
-                    speed = prefs.speechSpeed,
-                    isPreview = true
-                )
-            ) {
-                is VoiceBackendResult.Success -> {
-                    if (previewToken != ttsTurnToken || !isAppInForeground) {
-                        (res.data as? TtsAudioSource.ProgressiveStream)?.closeQuietly()
+            onDeviceTts.speak(
+                rawText = prefs.preferredLanguage.sampleReply,
+                language = prefs.preferredLanguage,
+                voiceGender = targetGender,
+                preferredVoiceName = preferredDeviceVoice,
+                speed = prefs.speechSpeed,
+                volume = prefs.speechVolume,
+                onCompletion = {
+                    if (previewToken == ttsTurnToken) {
                         _uiState.update { it.copy(previewingVoiceId = null) }
-                        return@launch
                     }
-                    audioPlayer.playAudioSource(
-                        source = res.data,
-                        speed = prefs.speechSpeed,
-                        volume = prefs.speechVolume,
-                        onCompletion = {
-                            if (previewToken == ttsTurnToken) {
-                                _uiState.update { it.copy(previewingVoiceId = null) }
-                            }
-                        },
-                        onInterrupted = {
-                            if (previewToken == ttsTurnToken) {
-                                _uiState.update { it.copy(previewingVoiceId = null) }
-                            }
-                        },
-                        onError = { err ->
-                            if (previewToken == ttsTurnToken) {
-                                _uiState.update { it.copy(previewingVoiceId = null, errorMessage = err) }
-                            }
-                        }
-                    )
-                }
-                is VoiceBackendResult.NotConfigured -> {
+                },
+                onInterrupted = {
+                    if (previewToken == ttsTurnToken) {
+                        _uiState.update { it.copy(previewingVoiceId = null) }
+                    }
+                },
+                onError = { err ->
                     if (previewToken == ttsTurnToken) {
                         _uiState.update {
                             it.copy(
                                 previewingVoiceId = null,
-                                voiceBackendNotice = res.message
+                                voiceBackendNotice = err
                             )
                         }
                     }
                 }
-                is VoiceBackendResult.Error -> {
-                    if (previewToken == ttsTurnToken) {
-                        _uiState.update {
-                            it.copy(
-                                previewingVoiceId = null,
-                                voiceBackendNotice = res.message
-                            )
-                        }
-                    }
-                }
-            }
+            )
         }
     }
 
@@ -1590,84 +1464,20 @@ class SaathiViewModel(
         activePreviewJob = null
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
         _uiState.update { it.copy(previewingVoiceId = null) }
     }
 
-    fun refreshBackendVoices(urlOverride: String? = null) {
-        val url = (urlOverride ?: preferences.value.voiceBackendUrl).trim()
-        if (url.isBlank()) return
-        viewModelScope.launch {
-            when (val res = voiceBackendClient.fetchConfiguredVoices(url)) {
-                is VoiceBackendResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            availableVoices = res.data.voices,
-                            activeTtsModel = res.data.ttsModel,
-                            activeSttModel = res.data.sttModel
-                        )
-                    }
-                }
-                else -> {}
-            }
-        }
+    fun refreshBackendVoices(@Suppress("UNUSED_PARAMETER") urlOverride: String? = null) {
+        onDeviceTts.refreshAvailability()
     }
 
-    fun searchIndianLibraryVoices(gender: VoiceGender, query: String = "") {
-        val url = preferences.value.voiceBackendUrl.trim()
-        if (url.isBlank()) {
-            _uiState.update {
-                it.copy(voiceBackendNotice = "Enter and test your Voice Backend URL first to browse open-source VEXYL-TTS speakers.")
-            }
-            return
-        }
-        _uiState.update { it.copy(isSearchingLibrary = true, voiceBackendNotice = null) }
-        viewModelScope.launch {
-            when (val res = voiceBackendClient.searchIndianVoiceLibrary(url, gender, query)) {
-                is VoiceBackendResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isSearchingLibrary = false,
-                            voiceLibraryCandidates = res.data
-                        )
-                    }
-                }
-                is VoiceBackendResult.NotConfigured -> {
-                    _uiState.update { it.copy(isSearchingLibrary = false, voiceBackendNotice = res.message) }
-                }
-                is VoiceBackendResult.Error -> {
-                    _uiState.update { it.copy(isSearchingLibrary = false, voiceBackendNotice = res.message) }
-                }
-            }
-        }
+    fun searchIndianLibraryVoices(@Suppress("UNUSED_PARAMETER") gender: VoiceGender, @Suppress("UNUSED_PARAMETER") query: String = "") {
+        onDeviceTts.refreshAvailability()
     }
 
-    fun configureBackendVoice(gender: VoiceGender, voiceId: String, voiceName: String) {
-        val url = preferences.value.voiceBackendUrl.trim()
-        val cleanVoiceId = SaathiVoiceCatalog.extractVoiceId(voiceId)
-        if (url.isBlank() || cleanVoiceId.isBlank()) return
-        _uiState.update { it.copy(isSavingBackendVoice = true, voiceBackendNotice = null) }
-        viewModelScope.launch {
-            when (val res = voiceBackendClient.updateBackendVoiceConfig(url, gender, cleanVoiceId, voiceName)) {
-                is VoiceBackendResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isSavingBackendVoice = false,
-                            availableVoices = res.data.voices,
-                            activeTtsModel = res.data.ttsModel,
-                            activeSttModel = res.data.sttModel,
-                            voiceBackendNotice = null
-                        )
-                    }
-                    selectVoice(cleanVoiceId, gender)
-                }
-                is VoiceBackendResult.NotConfigured -> {
-                    _uiState.update { it.copy(isSavingBackendVoice = false, voiceBackendNotice = res.message) }
-                }
-                is VoiceBackendResult.Error -> {
-                    _uiState.update { it.copy(isSavingBackendVoice = false, voiceBackendNotice = res.message) }
-                }
-            }
-        }
+    fun configureBackendVoice(gender: VoiceGender, voiceId: String, @Suppress("UNUSED_PARAMETER") voiceName: String) {
+        selectVoice(voiceId, gender)
     }
 
     fun testVoiceBackendHealth(url: String) {
@@ -1679,12 +1489,11 @@ class SaathiViewModel(
         }
         viewModelScope.launch {
             prefsRepo.setVoiceBackendUrl(url)
-            when (val res = voiceBackendClient.checkHealth(url)) {
+            when (val res = voiceBackendClient.checkHealth(url, requireRemoteTts = false)) {
                 is VoiceBackendResult.Success -> {
                     _uiState.update {
                         it.copy(healthState = BackendHealthState.Ready(res.data), voiceBackendNotice = null)
                     }
-                    refreshBackendVoices(url)
                 }
                 is VoiceBackendResult.NotConfigured -> _uiState.update {
                     it.copy(healthState = BackendHealthState.Failed(res.message))
@@ -1696,37 +1505,36 @@ class SaathiViewModel(
         }
     }
 
-    fun testVoiceConnection(urlOverride: String? = null) {
-        val targetUrl = (urlOverride ?: preferences.value.voiceBackendUrl).trim()
+    fun testVoiceConnection(@Suppress("UNUSED_PARAMETER") urlOverride: String? = null) {
         _uiState.update { it.copy(voiceTestState = BackendHealthState.Checking) }
         viewModelScope.launch {
-            if (urlOverride != null && targetUrl.isNotBlank()) {
-                prefsRepo.setVoiceBackendUrl(targetUrl)
-            }
             val prefs = preferences.value
-            when (
-                val res = voiceBackendClient.testVoiceConnection(
-                    baseUrl = targetUrl,
-                    voiceGender = prefs.selectedVoiceGender,
-                    language = prefs.preferredLanguage
-                )
-            ) {
-                is VoiceBackendResult.Success -> {
+            val result = onDeviceTts.testOnDeviceVoice(
+                language = prefs.preferredLanguage,
+                voiceGender = prefs.selectedVoiceGender,
+                preferredVoiceName = prefs.selectedVoiceId,
+                speed = prefs.speechSpeed,
+                volume = prefs.speechVolume
+            )
+            result.fold(
+                onSuccess = { detail ->
                     _uiState.update {
                         it.copy(
-                            voiceTestState = BackendHealthState.Ready(res.data),
+                            voiceTestState = BackendHealthState.Ready(detail),
                             voiceBackendNotice = null
                         )
                     }
-                    refreshBackendVoices(targetUrl)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            voiceTestState = BackendHealthState.Failed(
+                                err.message ?: "On-device Android Text-to-Speech is not ready for ${prefs.preferredLanguage.displayName}."
+                            )
+                        )
+                    }
                 }
-                is VoiceBackendResult.NotConfigured -> _uiState.update {
-                    it.copy(voiceTestState = BackendHealthState.Failed(res.message))
-                }
-                is VoiceBackendResult.Error -> _uiState.update {
-                    it.copy(voiceTestState = BackendHealthState.Failed(res.message))
-                }
-            }
+            )
         }
     }
 
@@ -1834,6 +1642,7 @@ class SaathiViewModel(
         val nextMuted = !_uiState.value.isMuted
         if (nextMuted) {
             audioPlayer.stop()
+            onDeviceTts.stop()
             speakingPulseJob?.cancel()
             if (_uiState.value.voiceSessionState == VoiceSessionState.SPEAKING ||
                 _uiState.value.voiceSessionState == VoiceSessionState.GREETING
@@ -1881,18 +1690,11 @@ class SaathiViewModel(
     }
 
     fun selectVoice(voiceId: String, gender: VoiceGender) {
-        val extracted = SaathiVoiceCatalog.extractVoiceId(voiceId)
-        val backendOptionId = _uiState.value.availableVoices
-            .firstOrNull { it.gender == gender }
-            ?.configuredVoiceId
-            ?.let { SaathiVoiceCatalog.extractVoiceId(it) }
-            .orEmpty()
-
+        val extracted = voiceId.trim()
         val resolvedId = when {
-            extracted.isNotBlank() &&
-                extracted != SaathiVoiceCatalog.SLOT_FEMALE &&
-                extracted != SaathiVoiceCatalog.SLOT_MALE -> extracted
-            backendOptionId.isNotBlank() -> backendOptionId
+            extracted.equals(SaathiVoiceCatalog.SLOT_FEMALE, ignoreCase = true) -> SaathiVoiceCatalog.SLOT_FEMALE
+            extracted.equals(SaathiVoiceCatalog.SLOT_MALE, ignoreCase = true) -> SaathiVoiceCatalog.SLOT_MALE
+            extracted.isNotBlank() -> extracted
             else -> SaathiVoiceCatalog.slotForGender(gender)
         }
 
@@ -1904,6 +1706,7 @@ class SaathiViewModel(
         speakingPulseJob = null
         voiceBackendClient.cancelActiveTtsRequest()
         audioPlayer.stop()
+        onDeviceTts.stop()
         _uiState.update { state ->
             val wasSpeaking = state.voiceSessionState == VoiceSessionState.SPEAKING ||
                 state.voiceSessionState == VoiceSessionState.GREETING
@@ -2128,6 +1931,7 @@ class SaathiViewModel(
 
     public override fun onCleared() {
         interruptCurrentResponse(markInterrupted = false)
+        onDeviceTts.shutdown()
         super.onCleared()
     }
 

@@ -573,6 +573,13 @@ class SaathiAiRepository internal constructor(
                   * Empathetic / caring / serious: "Hey... I'm really sorry you're dealing with that. Take your time, tell me what happened."
                 - Do NOT switch into Telugu or Hindi unless the user explicitly asks.
             """.trimIndent()
+            else -> """
+                CRITICAL LANGUAGE RULE (NATURAL CONVERSATIONAL ${language.displayName.uppercase()}):
+                - Respond ONLY in natural, warm, everyday conversational ${language.displayName} (${language.nativeName}).
+                - Talk like a close, relaxed friend on a phone call using natural everyday phrasing, never stiff or textbook translations.
+                - Keep punctuation clean and natural so Android on-device Text-to-Speech pronounces every phrase smoothly.
+                - Do NOT switch into another language unless the user explicitly asks.
+            """.trimIndent()
         }
 
         val lengthGuidance = if (isVoiceMode) {
